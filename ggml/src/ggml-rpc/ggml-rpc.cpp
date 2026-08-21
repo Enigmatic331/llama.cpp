@@ -90,6 +90,8 @@ const size_t HASH_THRESHOLD = 10 * 1024 * 1024;
 // Maximum number of graphs cached per device; client and server must use the same value
 // so that both sides clear their caches at the same point in the message stream
 const size_t GRAPH_CACHE_MAX = 1024;
+// maximum number of ranks in a direct server-to-server communicator (-sm tensor over RPC)
+static constexpr uint32_t RPC_COMM_MAX_RANKS = 8;
 
 struct rpc_msg_hello_req {
     uint8_t conn_caps[RPC_CONN_CAPS_SIZE];
@@ -103,6 +105,8 @@ struct rpc_msg_hello_rsp {
     // port this server uses for direct server-to-server communication (collectives)
     uint16_t comm_port;
     uint8_t  conn_caps[RPC_CONN_CAPS_SIZE];
+    // address other servers should use to reach this server for collectives (empty: endpoint host)
+    char     comm_host[64];
 };
 
 struct rpc_msg_device_count_rsp {
@@ -224,8 +228,9 @@ struct rpc_msg_comm_init_req {
     uint32_t device;
     uint32_t rank;
     uint32_t world;
-    uint32_t port;      // rank > 0: rank 0's comm port (rank 0 listens on its own configured comm port)
-    char     host[64];  // rank > 0: rank 0's host
+    uint32_t padding;
+    uint16_t ports[RPC_COMM_MAX_RANKS];      // comm port of every rank
+    char     hosts[RPC_COMM_MAX_RANKS][64];  // comm host of every rank, reachable from the other ranks
 };
 
 struct rpc_msg_comm_init_rsp {
@@ -379,7 +384,7 @@ static bool send_rpc_cmd(socket_ptr sock, enum rpc_cmd cmd, const void * input, 
 // Performs HELLO handshake with transport auto-negotiation.
 // Advertises local capabilities via conn_caps; if the server responds with
 // matching capabilities, the socket is upgraded transparently.
-static bool negotiate_hello(const std::shared_ptr<socket_t> & sock, uint16_t * comm_port = nullptr) {
+static bool negotiate_hello(const std::shared_ptr<socket_t> & sock, uint16_t * comm_port = nullptr, std::string * comm_host = nullptr) {
     rpc_msg_hello_req request = {};
     rpc_msg_hello_rsp response = {};
 
@@ -397,6 +402,9 @@ static bool negotiate_hello(const std::shared_ptr<socket_t> & sock, uint16_t * c
     if (comm_port != nullptr) {
         *comm_port = response.comm_port;
     }
+    if (comm_host != nullptr) {
+        *comm_host = std::string(response.comm_host, strnlen(response.comm_host, sizeof(response.comm_host)));
+    }
     sock->update_caps(response.conn_caps);
     return true;
 }
@@ -404,11 +412,17 @@ static bool negotiate_hello(const std::shared_ptr<socket_t> & sock, uint16_t * c
 // comm port advertised by each server in its HELLO response, used for server-to-server collectives
 static std::mutex server_comm_port_mutex;
 static std::unordered_map<std::string, uint16_t> server_comm_ports;
+static std::unordered_map<std::string, std::string> server_comm_hosts;
 
 static uint16_t rpc_server_comm_port(const std::string & endpoint) {
     std::lock_guard<std::mutex> lock(server_comm_port_mutex);
     auto it = server_comm_ports.find(endpoint);
     return it != server_comm_ports.end() ? it->second : 0;
+}
+static std::string rpc_server_comm_host(const std::string & endpoint) {
+    std::lock_guard<std::mutex> lock(server_comm_port_mutex);
+    auto it = server_comm_hosts.find(endpoint);
+    return it != server_comm_hosts.end() ? it->second : std::string();
 }
 
 static std::shared_ptr<socket_t> get_socket(const std::string & endpoint) {
@@ -437,12 +451,14 @@ static std::shared_ptr<socket_t> get_socket(const std::string & endpoint) {
         return nullptr;
     }
     uint16_t comm_port = 0;
-    if (!negotiate_hello(sock, &comm_port)) {
+    std::string comm_host;
+    if (!negotiate_hello(sock, &comm_port, &comm_host)) {
         return nullptr;
     }
     {
         std::lock_guard<std::mutex> comm_port_lock(server_comm_port_mutex);
         server_comm_ports[endpoint] = comm_port;
+        server_comm_hosts[endpoint] = comm_host;
     }
     LOG_DBG("[%s] connected to %s\n", __func__, endpoint.c_str());
     sockets[endpoint] = sock;
@@ -965,9 +981,9 @@ void ggml_backend_rpc_get_device_memory(const char * endpoint, uint32_t device, 
 class rpc_server {
 public:
     rpc_server(std::vector<ggml_backend_t> all_backends, const char * cache_dir,
-               std::string comm_host, uint16_t comm_port)
+               std::string comm_host, uint16_t comm_port, std::string comm_host_adv)
         : backends(std::move(all_backends)), cache_dir(cache_dir),
-          comm_host(std::move(comm_host)), comm_port(comm_port) {
+          comm_host(std::move(comm_host)), comm_port(comm_port), comm_host_adv(std::move(comm_host_adv)) {
         stored_graphs.resize(backends.size());
         comm_states.resize(backends.size());
     }
@@ -1013,7 +1029,7 @@ private:
 
     // pairwise allreduce over a direct connection to the peer server
     struct comm_state {
-        socket_ptr              peer;
+        std::vector<socket_ptr> peers; // indexed by rank; own slot stays empty
         uint32_t                rank = 0;
         uint32_t                world = 0;
         ggml_backend_buffer_ptr scratch;
@@ -1027,6 +1043,8 @@ private:
     // host and port this server binds for direct server-to-server communication (collectives)
     std::string comm_host;
     uint16_t    comm_port;
+    // address advertised to clients for other servers to reach this one (rpc-server --comm-host)
+    std::string comm_host_adv;
     std::unordered_set<ggml_backend_buffer_t> buffers;
     // computed graphs cached per backend, keyed by uid
     std::vector<std::unordered_map<uint64_t, stored_graph>> stored_graphs;
@@ -1038,6 +1056,8 @@ void rpc_server::hello(rpc_msg_hello_rsp & response) {
     response.minor     = RPC_PROTO_MINOR_VERSION;
     response.patch     = RPC_PROTO_PATCH_VERSION;
     response.comm_port = comm_port;
+    memset(response.comm_host, 0, sizeof(response.comm_host));
+    strncpy(response.comm_host, comm_host_adv.c_str(), sizeof(response.comm_host) - 1);
     LOG_DBG("[%s] version: %d.%d.%d\n", __func__, response.major, response.minor, response.patch);
 }
 
@@ -1771,61 +1791,77 @@ void rpc_server::sync_all_backends() {
 // so it gets the same transport upgrades (e.g. RDMA).
 bool rpc_server::comm_init(const rpc_msg_comm_init_req & request, rpc_msg_comm_init_rsp & response) {
     response.ok = 0;
-    if (request.device >= backends.size() || request.world != 2 || request.rank >= request.world) {
+    const uint32_t rank  = request.rank;
+    const uint32_t world = request.world;
+    if (request.device >= backends.size() || world < 2 || world > RPC_COMM_MAX_RANKS || rank >= world) {
         return true;
     }
     comm_state & state = comm_states[request.device];
-    if (state.peer != nullptr) {
+    if (!state.peers.empty()) {
         response.ok = 1;
         return true;
     }
+    std::vector<socket_ptr> peers(world);
     uint8_t local_caps[RPC_CONN_CAPS_SIZE] = {};
     uint8_t remote_caps[RPC_CONN_CAPS_SIZE] = {};
-    if (request.rank == 0) {
+    // Full mesh: every rank connects to the lower ranks (which listen first) and then accepts the
+    // higher ranks. The connector sends its rank as a tag so the acceptor can place the socket.
+    // Each link negotiates the same caps as a client HELLO, so it gets the same upgrades (RDMA).
+    for (uint32_t j = 0; j < rank; j++) {
+        const std::string host(request.hosts[j], strnlen(request.hosts[j], sizeof(request.hosts[j])));
+        socket_ptr sock;
+        // the lower rank may not be listening yet, retry for a few seconds
+        for (int i = 0; i < 200 && sock == nullptr; i++) {
+            sock = socket_t::connect(host.c_str(), request.ports[j]);
+            if (sock == nullptr) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+        }
+        if (sock == nullptr) {
+            GGML_LOG_ERROR("[%s] rank %u failed to connect to rank %u at %s:%u\n", __func__, rank, j, host.c_str(), request.ports[j]);
+            return true;
+        }
+        const uint32_t tag = rank;
+        sock->get_caps(local_caps);
+        if (!sock->send_data(&tag, sizeof(tag)) || !sock->send_data(local_caps, sizeof(local_caps)) ||
+                !sock->recv_data(remote_caps, sizeof(remote_caps))) {
+            return true;
+        }
+        sock->update_caps(remote_caps);
+        peers[j] = sock;
+    }
+    if (rank + 1 < world) {
         // listen on the same host the server was bound to, on the configured comm port
         socket_ptr srv = socket_t::create_server(comm_host.c_str(), comm_port);
         if (srv == nullptr) {
             GGML_LOG_ERROR("[%s] failed to listen on comm port %u\n", __func__, comm_port);
             return true;
         }
-        state.peer = srv->accept();
-        if (state.peer == nullptr) {
-            return true;
-        }
-        if (!state.peer->recv_data(remote_caps, sizeof(remote_caps))) {
-            state.peer = nullptr;
-            return true;
-        }
-        state.peer->get_caps(local_caps);
-        if (!state.peer->send_data(local_caps, sizeof(local_caps))) {
-            state.peer = nullptr;
-            return true;
-        }
-        state.peer->update_caps(remote_caps);
-    } else {
-        const std::string host(request.host, strnlen(request.host, sizeof(request.host)));
-        // rank 0 may not be listening yet, retry for a few seconds
-        for (int i = 0; i < 100 && state.peer == nullptr; i++) {
-            state.peer = socket_t::connect(host.c_str(), request.port);
-            if (state.peer == nullptr) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        for (uint32_t n = rank + 1; n < world; n++) {
+            socket_ptr sock = srv->accept();
+            if (sock == nullptr) {
+                return true;
             }
+            uint32_t tag = 0;
+            if (!sock->recv_data(&tag, sizeof(tag)) || tag <= rank || tag >= world || peers[tag] != nullptr) {
+                GGML_LOG_ERROR("[%s] rank %u: unexpected peer tag %u\n", __func__, rank, tag);
+                return true;
+            }
+            if (!sock->recv_data(remote_caps, sizeof(remote_caps))) {
+                return true;
+            }
+            sock->get_caps(local_caps);
+            if (!sock->send_data(local_caps, sizeof(local_caps))) {
+                return true;
+            }
+            sock->update_caps(remote_caps);
+            peers[tag] = sock;
         }
-        if (state.peer == nullptr) {
-            GGML_LOG_ERROR("[%s] failed to connect to peer %s:%u\n", __func__, host.c_str(), request.port);
-            return true;
-        }
-        state.peer->get_caps(local_caps);
-        if (!state.peer->send_data(local_caps, sizeof(local_caps)) ||
-            !state.peer->recv_data(remote_caps, sizeof(remote_caps))) {
-            state.peer = nullptr;
-            return true;
-        }
-        state.peer->update_caps(remote_caps);
     }
-    state.rank  = request.rank;
-    state.world = request.world;
-    GGML_LOG_INFO("[%s] device %u joined pairwise comm as rank %u\n", __func__, request.device, request.rank);
+    state.peers = std::move(peers);
+    state.rank  = rank;
+    state.world = world;
+    GGML_LOG_INFO("[%s] device %u joined comm as rank %u of %u\n", __func__, request.device, rank, world);
     response.ok = 1;
     return true;
 }
@@ -1835,13 +1871,13 @@ bool rpc_server::comm_allreduce(const rpc_msg_comm_allreduce_req & request) {
         return false;
     }
     comm_state & state = comm_states[request.device];
-    if (state.peer == nullptr) {
+    if (state.peers.empty() || state.world < 2) {
         GGML_LOG_ERROR("[%s] no communicator for device %u\n", __func__, request.device);
         return false;
     }
     ggml_backend_t backend = backends[request.device];
 
-    size_t ctx_size = 16*ggml_tensor_overhead() + 2*ggml_graph_overhead_custom(8, false);
+    size_t ctx_size = (8 + 4*RPC_COMM_MAX_RANKS)*ggml_tensor_overhead() + 2*RPC_COMM_MAX_RANKS*ggml_graph_overhead_custom(8, false);
     struct ggml_init_params params = {
         /*.mem_size   =*/ ctx_size,
         /*.mem_buffer =*/ NULL,
@@ -1913,40 +1949,51 @@ bool rpc_server::comm_allreduce(const rpc_msg_comm_allreduce_req & request) {
         ggml_backend_tensor_get(t_dst, state.send_buf.data(), 0, wire_bytes);
     }
 
-    // rank 0 sends first, rank 1 receives first, so large payloads cannot deadlock
-    if (state.rank == 0) {
-        if (!state.peer->send_data(state.send_buf.data(), wire_bytes) ||
-            !state.peer->recv_data(state.recv_buf.data(), wire_bytes)) {
-            return false;
-        }
-    } else {
-        if (!state.peer->recv_data(state.recv_buf.data(), wire_bytes) ||
-            !state.peer->send_data(state.send_buf.data(), wire_bytes)) {
-            return false;
-        }
-    }
-
+    // Exchange the (unchanged) local partial with every peer in ascending rank order and accumulate
+    // each received partial into t_dst. Within a pair the lower rank sends first and the higher
+    // rank receives first, so large payloads cannot deadlock for any number of ranks.
     ggml_tensor * t_peer = new_scratch_tensor(t_dst->type, wire_bf16 ? (size_t) ne*4 : 0);
-    ggml_tensor * t_cast = nullptr;
-    if (wire_bf16) {
-        ggml_backend_tensor_set(t_wire_recv, state.recv_buf.data(), 0, wire_bytes);
-        t_cast = new_cpy_node(t_wire_recv, t_peer);
-    } else {
-        ggml_backend_tensor_set(t_peer, state.recv_buf.data(), 0, wire_bytes);
-    }
-
-    ggml_tensor * t_red = ggml_new_tensor_4d(ctx, t_dst->type, t_dst->ne[0], t_dst->ne[1], t_dst->ne[2], t_dst->ne[3]);
-    t_red->op     = GGML_OP_ADD;
-    t_red->src[0] = t_dst;
-    t_red->src[1] = t_peer;
-    t_red->buffer = t_dst->buffer;
-    t_red->data   = t_dst->data;
-    t_red->flags |= GGML_TENSOR_FLAG_COMPUTE;
-
-    if (t_cast != nullptr) {
-        compute_nodes(t_cast, t_red);
-    } else {
-        compute_nodes(t_red, nullptr);
+    for (uint32_t r = 0; r < state.world; r++) {
+        if (r == state.rank) {
+            continue;
+        }
+        socket_ptr & peer = state.peers[r];
+        if (peer == nullptr) {
+            GGML_LOG_ERROR("[%s] rank %u has no link to rank %u\n", __func__, state.rank, r);
+            return false;
+        }
+        if (state.rank < r) {
+            if (!peer->send_data(state.send_buf.data(), wire_bytes) ||
+                !peer->recv_data(state.recv_buf.data(), wire_bytes)) {
+                return false;
+            }
+        } else {
+            if (!peer->recv_data(state.recv_buf.data(), wire_bytes) ||
+                !peer->send_data(state.send_buf.data(), wire_bytes)) {
+                return false;
+            }
+        }
+        // the scratch tensors are reused for every peer: wait for the previous accumulation
+        ggml_backend_synchronize(backend);
+        ggml_tensor * t_cast = nullptr;
+        if (wire_bf16) {
+            ggml_backend_tensor_set(t_wire_recv, state.recv_buf.data(), 0, wire_bytes);
+            t_cast = new_cpy_node(t_wire_recv, t_peer);
+        } else {
+            ggml_backend_tensor_set(t_peer, state.recv_buf.data(), 0, wire_bytes);
+        }
+        ggml_tensor * t_red = ggml_new_tensor_4d(ctx, t_dst->type, t_dst->ne[0], t_dst->ne[1], t_dst->ne[2], t_dst->ne[3]);
+        t_red->op     = GGML_OP_ADD;
+        t_red->src[0] = t_dst;
+        t_red->src[1] = t_peer;
+        t_red->buffer = t_dst->buffer;
+        t_red->data   = t_dst->data;
+        t_red->flags |= GGML_TENSOR_FLAG_COMPUTE;
+        if (t_cast != nullptr) {
+            compute_nodes(t_cast, t_red);
+        } else {
+            compute_nodes(t_red, nullptr);
+        }
     }
     return true;
 }
@@ -1980,8 +2027,8 @@ rpc_server::~rpc_server() {
 }
 
 static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const char * cache_dir,
-                             const std::string & comm_host, uint16_t comm_port, socket_ptr sock) {
-    rpc_server server(backends, cache_dir, comm_host, comm_port);
+                             const std::string & comm_host, uint16_t comm_port, const std::string & comm_host_adv, socket_ptr sock) {
+    rpc_server server(backends, cache_dir, comm_host, comm_port, comm_host_adv);
     uint8_t cmd;
     if (!sock->recv_data(&cmd, 1)) {
         return;
@@ -2319,7 +2366,7 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
 
 void ggml_backend_rpc_start_server(const char * endpoint, const char * cache_dir,
                                    size_t n_threads, size_t n_devices, ggml_backend_dev_t * devices,
-                                   uint16_t comm_port) {
+                                   uint16_t comm_port, const char * comm_host_adv) {
     if (n_devices == 0 || devices == nullptr) {
         fprintf(stderr, "Invalid arguments to ggml_backend_rpc_start_server\n");
         return;
@@ -2331,6 +2378,7 @@ void ggml_backend_rpc_start_server(const char * endpoint, const char * cache_dir
         RPC_PROTO_PATCH_VERSION);
     printf("  endpoint       : %s\n", endpoint);
     printf("  comm port      : %u\n", comm_port);
+    printf("  comm host adv. : %s\n", comm_host_adv && comm_host_adv[0] ? comm_host_adv : "(endpoint host)");
     printf("  local cache    : %s\n", cache_dir ? cache_dir : "n/a");
     printf("Devices:\n");
     for (size_t i = 0; i < n_devices; i++) {
@@ -2382,7 +2430,7 @@ void ggml_backend_rpc_start_server(const char * endpoint, const char * cache_dir
         }
         printf("Accepted client connection\n");
         fflush(stdout);
-        rpc_serve_client(backends, cache_dir, host, comm_port, client_socket);
+        rpc_serve_client(backends, cache_dir, host, comm_port, std::string(comm_host_adv ? comm_host_adv : ""), client_socket);
         printf("Client connection closed\n");
         fflush(stdout);
     }
@@ -2535,9 +2583,9 @@ static void ggml_backend_rpc_comm_free(void * comm_ctx_v) {
 }
 
 static void * ggml_backend_rpc_comm_init(ggml_backend_t * backends, size_t n_backends) {
-    // only the pairwise (world size 2) case is implemented; other configurations fall back
-    // to the generic allreduce which routes tensor data through the client
-    if (n_backends != 2 || std::getenv("GGML_RPC_NO_COMM") != nullptr) {
+    // direct server-to-server communicator for up to RPC_COMM_MAX_RANKS ranks; other configurations
+    // fall back to the generic allreduce which routes tensor data through the client
+    if (n_backends < 2 || n_backends > RPC_COMM_MAX_RANKS || std::getenv("GGML_RPC_NO_COMM") != nullptr) {
         return nullptr;
     }
     std::vector<ggml_backend_rpc_comm_context::rank_info> ranks;
@@ -2560,34 +2608,37 @@ static void * ggml_backend_rpc_comm_init(ggml_backend_t * backends, size_t n_bac
         ranks.push_back({rpc_ctx->endpoint, rpc_ctx->device});
     }
 
-    // rank 1 connects to rank 0's serving host on the comm port advertised in rank 0's HELLO
-    // response; the servers must be reachable from each other (binding to 127.0.0.1 is fine
-    // as long as all servers run on the same machine)
-    std::string host0;
-    int port0;
-    if (!parse_endpoint(ranks[0].endpoint, host0, port0)) {
-        return nullptr;
-    }
-    const uint16_t comm_port = rpc_server_comm_port(ranks[0].endpoint);
-    if (comm_port == 0) {
-        GGML_LOG_WARN("%s: server %s does not advertise a comm port\n", __func__, ranks[0].endpoint.c_str());
-        return nullptr;
-    }
-    if (host0.size() >= 64) {
-        return nullptr;
+    // Every rank needs the comm host:port of every rank. The host is the address the server
+    // advertises in its HELLO (rpc-server --comm-host), falling back to the endpoint host; the
+    // servers must be reachable from each other on those addresses.
+    rpc_msg_comm_init_req base = {};
+    for (size_t j = 0; j < n_backends; j++) {
+        std::string host = rpc_server_comm_host(ranks[j].endpoint);
+        if (host.empty()) {
+            int port_unused;
+            if (!parse_endpoint(ranks[j].endpoint, host, port_unused)) {
+                return nullptr;
+            }
+        }
+        const uint16_t comm_port = rpc_server_comm_port(ranks[j].endpoint);
+        if (comm_port == 0) {
+            GGML_LOG_WARN("%s: server %s does not advertise a comm port\n", __func__, ranks[j].endpoint.c_str());
+            return nullptr;
+        }
+        if (host.size() >= sizeof(base.hosts[j])) {
+            return nullptr;
+        }
+        memcpy(base.hosts[j], host.c_str(), host.size());
+        base.ports[j] = comm_port;
     }
 
-    // Send all init requests before reading any response: rank 0 blocks in accept
-    // until rank 1 has connected.
+    // Send all init requests before reading any response: the ranks block in connect/accept
+    // until the whole mesh is up.
     for (size_t i = 0; i < n_backends; i++) {
-        rpc_msg_comm_init_req request = {};
+        rpc_msg_comm_init_req request = base;
         request.device = ranks[i].device;
         request.rank   = (uint32_t) i;
         request.world  = (uint32_t) n_backends;
-        request.port   = comm_port;
-        if (i > 0) {
-            memcpy(request.host, host0.c_str(), host0.size());
-        }
         auto sock = get_socket(ranks[i].endpoint);
         if (sock == nullptr || !send_rpc_cmd(sock, RPC_CMD_COMM_INIT, &request, sizeof(request))) {
             return nullptr;
@@ -2607,8 +2658,8 @@ static void * ggml_backend_rpc_comm_init(ggml_backend_t * backends, size_t n_bac
     if (!ok) {
         return nullptr;
     }
-    GGML_LOG_INFO("%s: pairwise communicator initialized (%s <-> %s)\n", __func__,
-                  ranks[0].endpoint.c_str(), ranks[1].endpoint.c_str());
+    GGML_LOG_INFO("%s: direct communicator initialized with %zu ranks (%s ... %s)\n", __func__,
+                  n_backends, ranks[0].endpoint.c_str(), ranks[n_backends - 1].endpoint.c_str());
     return new ggml_backend_rpc_comm_context{std::move(ranks)};
 }
 

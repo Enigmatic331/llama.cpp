@@ -173,6 +173,7 @@ struct rpc_server_params {
     std::string              host        = "127.0.0.1";
     int                      port        = 50052;
     int                      comm_port   = 0; // 0 = default (port + 1000)
+    std::string              comm_host;       // address advertised to other servers for collectives (default: endpoint host)
     bool                     use_cache   = false;
     int                      n_threads   = std::max(1U, std::thread::hardware_concurrency()/2);
     std::vector<std::string> devices;
@@ -188,6 +189,8 @@ static void print_usage(int /*argc*/, char ** argv, rpc_server_params params) {
     fprintf(stderr, "  -p, --port PORT                  port to bind to (default: %d)\n", params.port);
     fprintf(stderr, "  -C, --comm-port PORT             port for direct server-to-server communication,\n");
     fprintf(stderr, "                                   used for tensor parallelism (default: PORT + 1000)\n");
+    fprintf(stderr, "  -A, --comm-host HOST             address other rpc-servers use to reach this one for\n");
+    fprintf(stderr, "                                   tensor parallelism (default: the endpoint host)\n");
     fprintf(stderr, "  -c, --cache                      enable local file cache\n");
     fprintf(stderr, "\n");
 }
@@ -242,6 +245,11 @@ static bool rpc_server_params_parse(int argc, char ** argv, rpc_server_params & 
             if (params.comm_port <= 0 || params.comm_port > 65535) {
                 return false;
             }
+        } else if (arg == "-A" || arg == "--comm-host") {
+            if (++i >= argc) {
+                return false;
+            }
+            params.comm_host = argv[i];
         } else if (arg == "-c" || arg == "--cache") {
             params.use_cache = true;
         } else if (arg == "-h" || arg == "--help") {
@@ -360,6 +368,6 @@ int main(int argc, char * argv[]) {
     }
 
     start_server_fn(endpoint.c_str(), cache_dir, params.n_threads, devices.size(), devices.data(),
-                    (uint16_t) params.comm_port);
+                    (uint16_t) params.comm_port, params.comm_host.c_str());
     return 0;
 }

@@ -172,8 +172,29 @@ bool socket_t::impl::tcp_peer_closed() {
 std::optional<rdma_gid_t> socket_t::impl::rdma_build_target_gid() {
     sockaddr_storage addr = {};
     socklen_t addr_len = sizeof(addr);
-    if (getsockname(fd, reinterpret_cast<sockaddr *>(&addr), &addr_len) != 0) {
-        return std::nullopt;
+    // Prefer the local address the kernel routes towards the PEER over the address this TCP
+    // connection happens to be bound to: on multi-NIC hosts a server can be reached through an
+    // IP that lives on a different NIC than the one facing the peer, and the RDMA device must be
+    // the one on the wire towards the peer. A connected UDP socket yields the routed source address.
+    bool have_addr = false;
+    sockaddr_storage peer = {};
+    socklen_t peer_len = sizeof(peer);
+    if (getpeername(fd, reinterpret_cast<sockaddr *>(&peer), &peer_len) == 0 &&
+            (peer.ss_family == AF_INET || peer.ss_family == AF_INET6)) {
+        const int ufd = ::socket(peer.ss_family, SOCK_DGRAM, 0);
+        if (ufd >= 0) {
+            if (::connect(ufd, reinterpret_cast<sockaddr *>(&peer), peer_len) == 0 &&
+                    getsockname(ufd, reinterpret_cast<sockaddr *>(&addr), &addr_len) == 0) {
+                have_addr = true;
+            }
+            ::close(ufd);
+        }
+    }
+    if (!have_addr) {
+        addr_len = sizeof(addr);
+        if (getsockname(fd, reinterpret_cast<sockaddr *>(&addr), &addr_len) != 0) {
+            return std::nullopt;
+        }
     }
     rdma_gid_t target = {};
     if (addr.ss_family == AF_INET) {
@@ -618,7 +639,7 @@ socket_ptr socket_t::create_server(const char * host, int port) {
     if (bind(sockfd, (struct sockaddr *) &serv_addr, sizeof(serv_addr)) < 0) {
         return nullptr;
     }
-    if (listen(sockfd, 1) < 0) {
+    if (listen(sockfd, 16) < 0) {
         return nullptr;
     }
     return socket_ptr(new socket_t(std::make_unique<impl>(sockfd)));
