@@ -1961,13 +1961,18 @@ bool rpc_server::comm_allreduce(const rpc_msg_comm_allreduce_req & request) {
     if (!state.zc_disabled) {
         ggml_backend_dev_t dev = ggml_backend_get_device(backend);
         ggml_backend_buffer_type_t hbuft = dev ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
-        bool zc = hbuft != nullptr && ggml_backend_dev_supports_buft(dev, hbuft);
+        // pinned host memory is directly addressable by the device under UVA (natively on unified-memory
+        // GPUs, over the bus otherwise), so we only require that a host buffer type exists
+        bool zc = hbuft != nullptr;
+        const char * why = zc ? nullptr : "backend has no host buffer type";
         for (uint32_t r = 0; zc && r < state.world; r++) {
             if (r != state.rank && (state.peers[r] == nullptr || !state.peers[r]->is_rdma())) {
                 zc = false;
+                why = "not every peer link is on RDMA";
             }
         }
         if (!zc) {
+            GGML_LOG_INFO("[%s] zero-copy allreduce disabled: %s\n", __func__, why);
             state.zc_disabled = true; // decided once per communicator
         } else {
             const size_t slot = (wire_bytes + 4095) & ~((size_t) 4095);
