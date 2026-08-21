@@ -1055,6 +1055,11 @@ private:
         size_t                  hslot = 0;
         std::vector<void *>     hmr;      // per peer rank: MR handle of hscratch on that connection
         bool                    zc_disabled = false;
+        // profiling (GGML_RPC_COMM_PROFILE=1): accumulated ns per phase, stage count, end of previous stage
+        uint64_t                prof[8] = {0};
+        uint64_t                prof_n = 0;
+        uint64_t                prof_bytes = 0;
+        std::chrono::steady_clock::time_point prof_prev_end{};
     };
 
     std::vector<ggml_backend_t> backends;
@@ -2007,6 +2012,11 @@ bool rpc_server::comm_allreduce(const rpc_msg_comm_allreduce_req & request) {
             }
             char * hbase = (char *) ggml_backend_buffer_get_base(state.hscratch.get());
             const size_t slot = state.hslot;
+            static const bool prof_on = std::getenv("GGML_RPC_COMM_PROFILE") != nullptr;
+            using prof_clock = std::chrono::steady_clock;
+            prof_clock::time_point pt[8];
+            auto pnow = [&](int i) { if (prof_on) pt[i] = prof_clock::now(); };
+            pnow(0);
             auto host_tensor = [&](ggml_type type, size_t offset) {
                 ggml_tensor * t = ggml_new_tensor_4d(ctx, type, t_dst->ne[0], t_dst->ne[1], t_dst->ne[2], t_dst->ne[3]);
                 t->buffer = state.hscratch.get();
@@ -2017,9 +2027,11 @@ bool rpc_server::comm_allreduce(const rpc_msg_comm_allreduce_req & request) {
             //    before (a) we read t_dst and (b) peers may overwrite our recv slots (they only write after
             //    receiving this stage's descriptor, which we send after this sync)
             ggml_backend_synchronize(backend);
+            pnow(1);
             ggml_tensor * t_send = host_tensor(wire_bf16 ? GGML_TYPE_BF16 : GGML_TYPE_F32, 0);
             compute_nodes(new_cpy_node(t_dst, t_send), nullptr);
             ggml_backend_synchronize(backend);
+            pnow(2);
             // 2) descriptor exchange (where each peer may write, with which key); lower rank sends first
             struct zc_hdr { uint64_t base; uint32_t rkey; uint32_t slot; };
             std::vector<zc_hdr> peer_hdr(state.world);
@@ -2034,6 +2046,7 @@ bool rpc_server::comm_allreduce(const rpc_msg_comm_allreduce_req & request) {
                 }
                 if (!ok) return false;
             }
+            pnow(3);
             // 3) write our partial into every peer's recv slot reserved for our rank
             for (uint32_t r = 0; r < state.world; r++) {
                 if (r == state.rank) continue;
@@ -2047,12 +2060,14 @@ bool rpc_server::comm_allreduce(const rpc_msg_comm_allreduce_req & request) {
                 if (r == state.rank) continue;
                 if (!state.peers[r]->rdma_write_wait()) return false;
             }
+            pnow(4);
             // 4) wait until every peer has written into our slots
             for (uint32_t r = 0; r < state.world; r++) {
                 if (r == state.rank) continue;
                 uint32_t imm = 0;
                 if (!state.peers[r]->rdma_wait_imm(&imm)) return false;
             }
+            pnow(5);
             // 5) accumulate the peers' partials in place (the GPU reads the pinned slots directly)
             for (uint32_t r = 0; r < state.world; r++) {
                 if (r == state.rank) continue;
@@ -2071,6 +2086,26 @@ bool rpc_server::comm_allreduce(const rpc_msg_comm_allreduce_req & request) {
                 } else {
                     t_red->src[1] = t_in;
                     compute_nodes(t_red, nullptr);
+                }
+            }
+            if (prof_on) {
+                pnow(6);
+                auto ns = [&](int a, int b) { return (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(pt[b] - pt[a]).count(); };
+                if (state.prof_n > 0) {
+                    state.prof[7] += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(pt[0] - state.prof_prev_end).count(); // gap
+                }
+                for (int i = 0; i < 6; i++) state.prof[i] += ns(i, i + 1);
+                state.prof[6] += ns(0, 6);
+                state.prof_bytes += wire_bytes;
+                state.prof_prev_end = pt[6];
+                state.prof_n++;
+                if (state.prof_n % 1000 == 0) {
+                    const double k = 1e-3 / 1000.0; // ns -> us, per stage
+                    GGML_LOG_INFO("[comm prof] rank %u: %llu stages, avg wire %.0f KB | us/stage: sync %.0f cpy %.0f desc %.0f write %.0f imm %.0f acc %.0f total %.0f | gap %.0f\n",
+                                  state.rank, (unsigned long long) state.prof_n, state.prof_bytes / 1000.0 / 1e3,
+                                  state.prof[0]*k, state.prof[1]*k, state.prof[2]*k, state.prof[3]*k, state.prof[4]*k, state.prof[5]*k, state.prof[6]*k, state.prof[7]*k);
+                    memset(state.prof, 0, sizeof(state.prof));
+                    state.prof_bytes = 0;
                 }
             }
             return true;
