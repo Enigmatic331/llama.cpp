@@ -3,6 +3,10 @@
 #include "ggml-backend-impl.h"
 #include "ggml-cpp.h"
 #include "transport.h"
+#ifdef GGML_RPC_NCCL
+#include <nccl.h>
+#include <cuda_runtime.h>
+#endif
 
 #include <array>
 #include <chrono>
@@ -1062,6 +1066,15 @@ private:
         size_t                  hslot = 0;
         std::vector<void *>     hmr;      // per peer rank: MR handle of hscratch on that connection
         bool                    zc_disabled = false;
+#ifdef GGML_RPC_NCCL
+        ncclUniqueId nccl_id{};
+        ncclComm_t   nccl        = nullptr;
+        cudaStream_t nccl_stream = nullptr;
+        int          nccl_dev    = -1;
+        bool         nccl_have_id = false;
+        bool         nccl_ready   = false;
+        bool         nccl_failed  = false;
+#endif
         std::vector<rpc_zc_hdr> peer_hdr;       // peers' descriptors, exchanged once per communicator
         bool                    hdr_exchanged = false;
         uint64_t                zc_stage = 0;   // parity selects the recv slot set (double buffering)
@@ -1897,6 +1910,23 @@ bool rpc_server::comm_init(const rpc_msg_comm_init_req & request, rpc_msg_comm_i
     state.peers = std::move(peers);
     state.rank  = rank;
     state.world = world;
+#ifdef GGML_RPC_NCCL
+    if (std::getenv("GGML_RPC_NCCL")) {
+        bool ok = true;
+        if (rank == 0) {
+            if (ncclGetUniqueId(&state.nccl_id) != ncclSuccess) {
+                GGML_LOG_WARN("[%s] ncclGetUniqueId failed; NCCL disabled\n", __func__);
+                ok = false;
+            }
+            for (uint32_t r = 1; r < world && ok; r++) {
+                ok = state.peers[r]->send_data(&state.nccl_id, sizeof(ncclUniqueId));
+            }
+        } else {
+            ok = state.peers[0]->recv_data(&state.nccl_id, sizeof(ncclUniqueId));
+        }
+        state.nccl_have_id = ok;
+    }
+#endif
     GGML_LOG_INFO("[%s] device %u joined comm as rank %u of %u\n", __func__, request.device, rank, world);
     response.ok = 1;
     return true;
@@ -1932,6 +1962,39 @@ bool rpc_server::comm_allreduce(const rpc_msg_comm_allreduce_req & request) {
     if (nbytes == 0) {
         return true;
     }
+#ifdef GGML_RPC_NCCL
+    // GPU-direct all-reduce straight on the partial's device memory; NCCL bootstraps over the mgmt
+    // socket (NCCL_SOCKET_IFNAME) and moves data over RoCE (NCCL_IB_HCA). Lazy comm init on the first call.
+    if (state.nccl_have_id && !state.nccl_failed && t_dst->type == GGML_TYPE_F32) {
+        if (!state.nccl_ready) {
+            cudaPointerAttributes attr = {};
+            if (cudaPointerGetAttributes(&attr, t_dst->data) == cudaSuccess && attr.type == cudaMemoryTypeDevice) {
+                state.nccl_dev = attr.device;
+                cudaSetDevice(state.nccl_dev);
+                if (cudaStreamCreate(&state.nccl_stream) == cudaSuccess &&
+                        ncclCommInitRank(&state.nccl, (int) state.world, state.nccl_id, (int) state.rank) == ncclSuccess) {
+                    state.nccl_ready = true;
+                    GGML_LOG_INFO("[%s] NCCL all-reduce active (rank %u of %u, device %d)\n", __func__, state.rank, state.world, state.nccl_dev);
+                } else {
+                    GGML_LOG_WARN("[%s] NCCL init failed; falling back to zero-copy path\n", __func__);
+                    state.nccl_failed = true;
+                }
+            } else {
+                state.nccl_failed = true;
+            }
+        }
+        if (state.nccl_ready) {
+            cudaSetDevice(state.nccl_dev);
+            ggml_backend_synchronize(backend); // the subgraph that produced this partial must be done
+            if (ncclAllReduce(t_dst->data, t_dst->data, (size_t) ne, ncclFloat, ncclSum, state.nccl, state.nccl_stream) == ncclSuccess &&
+                    cudaStreamSynchronize(state.nccl_stream) == cudaSuccess) {
+                return true;
+            }
+            GGML_LOG_ERROR("[%s] NCCL all-reduce failed mid-run\n", __func__);
+            state.nccl_failed = true; // ranks may now be desynced; next failure will surface
+        }
+    }
+#endif
     // reduce large partials in bf16 to halve the wire bytes; small (decode-sized) ones
     // stay f32 since the extra casts and sync cost more than the bytes saved
     const bool   wire_bf16  = t_dst->type == GGML_TYPE_F32 && ne >= 32768;
@@ -2305,6 +2368,16 @@ bool rpc_server::comm_free(const rpc_msg_comm_free_req & request) {
             if (st.hmr[i] && i < st.peers.size() && st.peers[i]) st.peers[i]->rdma_dereg_mr(st.hmr[i]);
         }
     }
+#ifdef GGML_RPC_NCCL
+    {
+        comm_state & st = comm_states[request.device];
+        if (st.nccl_ready) {
+            if (st.nccl_dev >= 0) cudaSetDevice(st.nccl_dev);
+            ncclCommDestroy(st.nccl);
+            if (st.nccl_stream) cudaStreamDestroy(st.nccl_stream);
+        }
+    }
+#endif
     comm_states[request.device] = comm_state();
     return true;
 }
