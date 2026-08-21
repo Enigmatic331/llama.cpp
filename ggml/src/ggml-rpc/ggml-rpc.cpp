@@ -1976,6 +1976,12 @@ bool rpc_server::comm_allreduce(const rpc_msg_comm_allreduce_req & request) {
     if (!state.zc_disabled) {
         ggml_backend_dev_t dev = ggml_backend_get_device(backend);
         ggml_backend_buffer_type_t hbuft = dev ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
+        // GGML_RPC_ZC_SCRATCH=cpu: plain system memory (malloc) instead of the device host buffer type; on unified-memory
+        // hosts the GPU can address it directly and the NIC may DMA it faster than cudaMallocHost memory
+        static const bool zc_cpu_scratch = [] { const char * e = std::getenv("GGML_RPC_ZC_SCRATCH"); return e && strcmp(e, "cpu") == 0; }();
+        if (zc_cpu_scratch) {
+            hbuft = ggml_backend_cpu_buffer_type();
+        }
         // pinned host memory is directly addressable by the device under UVA (natively on unified-memory
         // GPUs, over the bus otherwise), so we only require that a host buffer type exists
         bool zc = hbuft != nullptr;
@@ -2027,7 +2033,7 @@ bool rpc_server::comm_allreduce(const rpc_msg_comm_allreduce_req & request) {
         if (zc) {
             static bool announced = false;
             if (!announced) {
-                GGML_LOG_INFO("[%s] zero-copy allreduce active (%u ranks, pinned host scratch + RDMA write)\n", __func__, state.world);
+                GGML_LOG_INFO("[%s] zero-copy allreduce active (%u ranks, %s scratch + RDMA write)\n", __func__, state.world, zc_cpu_scratch ? "cpu" : "pinned host");
                 announced = true;
             }
             char * hbase = (char *) ggml_backend_buffer_get_base(state.hscratch.get());
