@@ -107,6 +107,9 @@ struct rpc_msg_hello_rsp {
     uint8_t  conn_caps[RPC_CONN_CAPS_SIZE];
     // address other servers should use to reach this server for collectives (empty: endpoint host)
     char     comm_host[64];
+    // non-zero when the server keeps a local tensor cache (clients probe with SET_TENSOR_HASH only then)
+    uint8_t  has_cache;
+    uint8_t  reserved[7];
 };
 
 struct rpc_msg_device_count_rsp {
@@ -287,11 +290,19 @@ struct ggml_backend_rpc_buffer_context {
 // RPC helper functions
 
 // Computes FNV-1a hash of the data
+// FNV-1a style hash over 8-byte words (tail bytes one at a time): ~8x the throughput of the byte loop.
+// Note: this changes the cache key format (entries written by older builds are simply not matched).
 static uint64_t fnv_hash(const uint8_t * data, size_t len) {
     const uint64_t fnv_prime = 0x100000001b3ULL;
-    uint64_t hash = 0xcbf29ce484222325ULL;
-
-    for (size_t i = 0; i < len; ++i) {
+    uint64_t hash = 0xcbf29ce484222325ULL ^ (uint64_t) len;
+    size_t i = 0;
+    for (; i + 8 <= len; i += 8) {
+        uint64_t w;
+        memcpy(&w, data + i, 8);
+        hash ^= w;
+        hash *= fnv_prime;
+    }
+    for (; i < len; ++i) {
         hash ^= data[i];
         hash *= fnv_prime;
     }
@@ -405,6 +416,7 @@ static bool negotiate_hello(const std::shared_ptr<socket_t> & sock, uint16_t * c
     if (comm_host != nullptr) {
         *comm_host = std::string(response.comm_host, strnlen(response.comm_host, sizeof(response.comm_host)));
     }
+    sock->peer_has_cache = response.has_cache != 0;
     sock->update_caps(response.conn_caps);
     return true;
 }
@@ -564,7 +576,8 @@ static void ggml_backend_rpc_buffer_memset_tensor(
 static void ggml_backend_rpc_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     ggml_backend_rpc_buffer_context * ctx = (ggml_backend_rpc_buffer_context *)buffer->context;
     rpc_tensor rpc_tensor = serialize_tensor(tensor);
-    if (size > HASH_THRESHOLD) {
+    // hashing the payload costs more than sending it unless the server can actually skip the transfer
+    if (size > HASH_THRESHOLD && ctx->sock->peer_has_cache) {
         rpc_msg_set_tensor_hash_req request;
         request.tensor = rpc_tensor;
         request.offset = offset;
@@ -1036,6 +1049,12 @@ private:
         size_t                  scratch_size = 0;
         std::vector<uint8_t>    send_buf;
         std::vector<uint8_t>    recv_buf;
+        // zero-copy path (RDMA peers + backend that computes on pinned host memory, e.g. unified-memory GPUs):
+        // pinned host scratch = [send slot | one recv slot per rank], registered once per peer connection
+        ggml_backend_buffer_ptr hscratch;
+        size_t                  hslot = 0;
+        std::vector<void *>     hmr;      // per peer rank: MR handle of hscratch on that connection
+        bool                    zc_disabled = false;
     };
 
     std::vector<ggml_backend_t> backends;
@@ -1057,6 +1076,8 @@ void rpc_server::hello(rpc_msg_hello_rsp & response) {
     response.patch     = RPC_PROTO_PATCH_VERSION;
     response.comm_port = comm_port;
     memset(response.comm_host, 0, sizeof(response.comm_host));
+    response.has_cache = cache_dir != nullptr ? 1 : 0;
+    memset(response.reserved, 0, sizeof(response.reserved));
     strncpy(response.comm_host, comm_host_adv.c_str(), sizeof(response.comm_host) - 1);
     LOG_DBG("[%s] version: %d.%d.%d\n", __func__, response.major, response.minor, response.patch);
 }
@@ -1934,6 +1955,123 @@ bool rpc_server::comm_allreduce(const rpc_msg_comm_allreduce_req & request) {
         GGML_ASSERT(status == GGML_STATUS_SUCCESS && "Unsuccessful graph computations are not supported with RPC");
     };
 
+    // ---- zero-copy path: RDMA-write the partial straight into the peers' pinned host scratch ----
+    // Requires every peer link on RDMA and a backend that computes directly on pinned host memory
+    // (integrated / unified-memory GPUs: the CUDA backend accepts its host buffer type there).
+    if (!state.zc_disabled) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+        ggml_backend_buffer_type_t hbuft = dev ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
+        bool zc = hbuft != nullptr && ggml_backend_dev_supports_buft(dev, hbuft);
+        for (uint32_t r = 0; zc && r < state.world; r++) {
+            if (r != state.rank && (state.peers[r] == nullptr || !state.peers[r]->is_rdma())) {
+                zc = false;
+            }
+        }
+        if (!zc) {
+            state.zc_disabled = true; // decided once per communicator
+        } else {
+            const size_t slot = (wire_bytes + 4095) & ~((size_t) 4095);
+            if (!state.hscratch || state.hslot < slot) {
+                for (size_t i = 0; i < state.hmr.size(); i++) {
+                    if (state.hmr[i]) state.peers[i]->rdma_dereg_mr(state.hmr[i]);
+                }
+                state.hmr.assign(state.world, nullptr);
+                state.hscratch.reset(ggml_backend_buft_alloc_buffer(hbuft, slot * (state.world + 1)));
+                state.hslot = state.hscratch ? slot : 0;
+                if (state.hscratch) {
+                    void * base = ggml_backend_buffer_get_base(state.hscratch.get());
+                    for (uint32_t r = 0; r < state.world && zc; r++) {
+                        if (r == state.rank) continue;
+                        state.hmr[r] = state.peers[r]->rdma_reg_mr(base, slot * (state.world + 1));
+                        if (state.hmr[r] == nullptr) zc = false;
+                    }
+                } else {
+                    zc = false;
+                }
+                if (!zc) {
+                    GGML_LOG_WARN("[%s] zero-copy allreduce unavailable (pinned scratch / MR), using staged path\n", __func__);
+                    state.zc_disabled = true;
+                }
+            }
+        }
+        if (zc) {
+            static bool announced = false;
+            if (!announced) {
+                GGML_LOG_INFO("[%s] zero-copy allreduce active (%u ranks, pinned host scratch + RDMA write)\n", __func__, state.world);
+                announced = true;
+            }
+            char * hbase = (char *) ggml_backend_buffer_get_base(state.hscratch.get());
+            const size_t slot = state.hslot;
+            auto host_tensor = [&](ggml_type type, size_t offset) {
+                ggml_tensor * t = ggml_new_tensor_4d(ctx, type, t_dst->ne[0], t_dst->ne[1], t_dst->ne[2], t_dst->ne[3]);
+                t->buffer = state.hscratch.get();
+                t->data   = hbase + offset;
+                return t;
+            };
+            // 1) the subgraph that produced this partial, and the previous stage's accumulations, must be done
+            //    before (a) we read t_dst and (b) peers may overwrite our recv slots (they only write after
+            //    receiving this stage's descriptor, which we send after this sync)
+            ggml_backend_synchronize(backend);
+            ggml_tensor * t_send = host_tensor(wire_bf16 ? GGML_TYPE_BF16 : GGML_TYPE_F32, 0);
+            compute_nodes(new_cpy_node(t_dst, t_send), nullptr);
+            ggml_backend_synchronize(backend);
+            // 2) descriptor exchange (where each peer may write, with which key); lower rank sends first
+            struct zc_hdr { uint64_t base; uint32_t rkey; uint32_t slot; };
+            std::vector<zc_hdr> peer_hdr(state.world);
+            for (uint32_t r = 0; r < state.world; r++) {
+                if (r == state.rank) continue;
+                zc_hdr mine = { (uint64_t)(uintptr_t) hbase, state.peers[r]->rdma_mr_rkey(state.hmr[r]), (uint32_t) slot };
+                bool ok;
+                if (state.rank < r) {
+                    ok = state.peers[r]->send_data(&mine, sizeof(mine)) && state.peers[r]->recv_data(&peer_hdr[r], sizeof(zc_hdr));
+                } else {
+                    ok = state.peers[r]->recv_data(&peer_hdr[r], sizeof(zc_hdr)) && state.peers[r]->send_data(&mine, sizeof(mine));
+                }
+                if (!ok) return false;
+            }
+            // 3) write our partial into every peer's recv slot reserved for our rank
+            for (uint32_t r = 0; r < state.world; r++) {
+                if (r == state.rank) continue;
+                const uint64_t remote = peer_hdr[r].base + (uint64_t)(1 + state.rank) * peer_hdr[r].slot;
+                if (!state.peers[r]->rdma_write_imm(state.hmr[r], hbase, wire_bytes, remote, peer_hdr[r].rkey, state.rank, /*wait=*/false)) {
+                    return false;
+                }
+            }
+            // the peers sit on different links: let the writes proceed concurrently, then collect completions
+            for (uint32_t r = 0; r < state.world; r++) {
+                if (r == state.rank) continue;
+                if (!state.peers[r]->rdma_write_wait()) return false;
+            }
+            // 4) wait until every peer has written into our slots
+            for (uint32_t r = 0; r < state.world; r++) {
+                if (r == state.rank) continue;
+                uint32_t imm = 0;
+                if (!state.peers[r]->rdma_wait_imm(&imm)) return false;
+            }
+            // 5) accumulate the peers' partials in place (the GPU reads the pinned slots directly)
+            for (uint32_t r = 0; r < state.world; r++) {
+                if (r == state.rank) continue;
+                ggml_tensor * t_in = host_tensor(wire_bf16 ? GGML_TYPE_BF16 : GGML_TYPE_F32, (size_t)(1 + r) * slot);
+                ggml_tensor * t_red = ggml_new_tensor_4d(ctx, t_dst->type, t_dst->ne[0], t_dst->ne[1], t_dst->ne[2], t_dst->ne[3]);
+                t_red->op     = GGML_OP_ADD;
+                t_red->src[0] = t_dst;
+                t_red->buffer = t_dst->buffer;
+                t_red->data   = t_dst->data;
+                t_red->flags |= GGML_TENSOR_FLAG_COMPUTE;
+                if (wire_bf16) {
+                    ggml_tensor * t_tmp = new_scratch_tensor(t_dst->type, 0);
+                    t_red->src[1] = t_tmp;
+                    compute_nodes(new_cpy_node(t_in, t_tmp), t_red);
+                    ggml_backend_synchronize(backend); // t_tmp is reused for the next peer
+                } else {
+                    t_red->src[1] = t_in;
+                    compute_nodes(t_red, nullptr);
+                }
+            }
+            return true;
+        }
+    }
+
     // wait for the pending subgraph that produced this partial
     ggml_backend_synchronize(backend);
 
@@ -2001,6 +2139,12 @@ bool rpc_server::comm_allreduce(const rpc_msg_comm_allreduce_req & request) {
 bool rpc_server::comm_free(const rpc_msg_comm_free_req & request) {
     if (request.device >= backends.size()) {
         return false;
+    }
+    {
+        comm_state & st = comm_states[request.device];
+        for (size_t i = 0; i < st.hmr.size(); i++) {
+            if (st.hmr[i] && i < st.peers.size() && st.peers[i]) st.peers[i]->rdma_dereg_mr(st.hmr[i]);
+        }
     }
     comm_states[request.device] = comm_state();
     return true;

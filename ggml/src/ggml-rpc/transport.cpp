@@ -1,4 +1,5 @@
 #include "transport.h"
+#include <deque>
 #include "ggml-impl.h"
 
 #ifdef _WIN32
@@ -127,6 +128,13 @@ struct socket_t::impl {
 
 #ifdef GGML_RPC_RDMA
     bool tcp_peer_closed();
+    void *   rdma_reg_mr(void * addr, size_t size);
+    uint32_t rdma_mr_rkey(void * mr);
+    bool     rdma_write_imm(void * mrv, const void * local_addr, size_t size, uint64_t remote_addr, uint32_t rkey, uint32_t imm, bool wait);
+    bool     rdma_write_wait();
+    bool     rdma_wait_imm(uint32_t * imm);
+    std::deque<uint32_t>                   pending_imm; // immediates that arrived while receiving data
+    std::deque<std::pair<int, uint32_t>>   pending_rx;  // data completions (slot, len) that arrived while waiting for an imm
     std::optional<rdma_gid_t> rdma_build_target_gid();
     bool rdma_probe();
     bool rdma_activate(uint32_t remote_qpn, uint32_t remote_psn, const uint8_t * remote_gid);
@@ -475,15 +483,26 @@ bool socket_t::impl::rdma_recv(void * data, size_t size) {
     uint8_t * dst = (uint8_t *)data;
     size_t rem = size;
     while (rem > 0) {
-        struct ibv_wc wc;
-        if (!rdma_poll(c->rcq, &wc)) return false;
-
-        int slot = (int)wc.wr_id;
-        size_t got = wc.byte_len;
+        int    slot;
+        size_t got;
+        if (!pending_rx.empty()) {
+            slot = pending_rx.front().first;
+            got  = pending_rx.front().second;
+            pending_rx.pop_front();
+        } else {
+            struct ibv_wc wc;
+            if (!rdma_poll(c->rcq, &wc)) return false;
+            slot = (int)wc.wr_id;
+            if (wc.opcode == IBV_WC_RECV_RDMA_WITH_IMM) {
+                // a zero-copy write landed while we were waiting for a message: remember it, free the slot
+                pending_imm.push_back(ntohl(wc.imm_data));
+                if (!c->post_rx(slot)) return false;
+                continue;
+            }
+            got = wc.byte_len;
+        }
         memcpy(dst, c->rx_slot(slot), got);
-
         if (!c->post_rx(slot)) return false;
-
         dst += got;
         rem -= got;
     }
@@ -712,5 +731,105 @@ void rpc_transport_shutdown() {
     }
     WSACleanup();
     g_rpc_transport_wsa_started = false;
+#endif
+}
+
+#ifdef GGML_RPC_RDMA
+void * socket_t::impl::rdma_reg_mr(void * addr, size_t size) {
+    if (!use_rdma || !rdma) return nullptr;
+    return ibv_reg_mr(rdma->pd, addr, size, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
+}
+uint32_t socket_t::impl::rdma_mr_rkey(void * mr) {
+    return mr ? ((struct ibv_mr *) mr)->rkey : 0;
+}
+bool socket_t::impl::rdma_write_imm(void * mrv, const void * local_addr, size_t size, uint64_t remote_addr, uint32_t rkey, uint32_t imm, bool wait) {
+    if (!use_rdma || !rdma || !mrv || size > 0x7fffffffu) return false;
+    struct ibv_mr * mr = (struct ibv_mr *) mrv;
+    struct ibv_sge sge = {};
+    sge.addr   = (uintptr_t) local_addr;
+    sge.length = (uint32_t) size;
+    sge.lkey   = mr->lkey;
+    struct ibv_send_wr wr = {}, * bad = nullptr;
+    wr.opcode              = IBV_WR_RDMA_WRITE_WITH_IMM;
+    wr.sg_list             = &sge;
+    wr.num_sge             = size > 0 ? 1 : 0;
+    wr.send_flags          = IBV_SEND_SIGNALED;
+    wr.imm_data            = htonl(imm);
+    wr.wr.rdma.remote_addr = remote_addr;
+    wr.wr.rdma.rkey        = rkey;
+    if (ibv_post_send(rdma->qp, &wr, &bad) != 0) return false;
+    if (!wait) return true;
+    return rdma_write_wait();
+}
+bool socket_t::impl::rdma_write_wait() {
+    if (!use_rdma || !rdma) return false;
+    struct ibv_wc wc;
+    return rdma_poll(rdma->scq, &wc);
+}
+bool socket_t::impl::rdma_wait_imm(uint32_t * imm) {
+    if (!use_rdma || !rdma) return false;
+    if (!pending_imm.empty()) {
+        *imm = pending_imm.front();
+        pending_imm.pop_front();
+        return true;
+    }
+    rdma_conn * c = rdma.get();
+    for (;;) {
+        struct ibv_wc wc;
+        if (!rdma_poll(c->rcq, &wc)) return false;
+        const int slot = (int)wc.wr_id;
+        if (wc.opcode == IBV_WC_RECV_RDMA_WITH_IMM) {
+            *imm = ntohl(wc.imm_data);
+            return c->post_rx(slot);
+        }
+        // a regular message arrived first (e.g. the next stage's descriptor): keep it for rdma_recv
+        pending_rx.push_back({slot, wc.byte_len});
+    }
+}
+#endif // GGML_RPC_RDMA
+
+bool socket_t::is_rdma() const {
+    return pimpl->use_rdma;
+}
+void * socket_t::rdma_reg_mr(void * addr, size_t size) {
+#ifdef GGML_RPC_RDMA
+    return pimpl->rdma_reg_mr(addr, size);
+#else
+    (void)addr; (void)size; return nullptr;
+#endif
+}
+void socket_t::rdma_dereg_mr(void * mr) {
+#ifdef GGML_RPC_RDMA
+    if (mr) ibv_dereg_mr((struct ibv_mr *) mr);
+#else
+    (void)mr;
+#endif
+}
+uint32_t socket_t::rdma_mr_rkey(void * mr) {
+#ifdef GGML_RPC_RDMA
+    return pimpl->rdma_mr_rkey(mr);
+#else
+    (void)mr; return 0;
+#endif
+}
+bool socket_t::rdma_write_imm(void * local_mr, const void * local_addr, size_t size, uint64_t remote_addr, uint32_t rkey, uint32_t imm, bool wait) {
+#ifdef GGML_RPC_RDMA
+    return pimpl->rdma_write_imm(local_mr, local_addr, size, remote_addr, rkey, imm, wait);
+#else
+    (void)local_mr; (void)local_addr; (void)size; (void)remote_addr; (void)rkey; (void)imm; (void)wait; return false;
+#endif
+}
+bool socket_t::rdma_write_wait() {
+#ifdef GGML_RPC_RDMA
+    return pimpl->rdma_write_wait();
+#else
+    return false;
+#endif
+}
+bool socket_t::rdma_wait_imm(uint32_t * imm) {
+#ifdef GGML_RPC_RDMA
+    return pimpl->rdma_wait_imm(imm);
+#else
+    (void)imm; return false;
 #endif
 }
