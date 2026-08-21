@@ -370,6 +370,8 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     static const std::regex pattern_attn_out_a_weight("blk\\.\\d*\\.attn_output_a\\.weight");
     static const std::regex pattern_attn_out_b_weight("blk\\.\\d*\\.attn_output_b\\.weight");
     static const std::regex pattern_attn_q_b_weight ("blk\\.\\d*\\.attn_q_b\\.weight");
+    static const std::regex pattern_attn_k_b_weight ("blk\\.\\d*\\.attn_k_b\\.weight");
+    static const std::regex pattern_attn_v_b_weight ("blk\\.\\d*\\.attn_v_b\\.weight");
     static const std::regex pattern_attn_gate_weight("blk\\.\\d*\\.attn_gate.weight");
 
     static const std::regex pattern_ssm_dt          ("blk\\.\\d*\\.ssm_dt.bias");
@@ -453,6 +455,28 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         // and the target hidden-state handoff stays within the same backends
         if (ud->model->arch == LLM_ARCH_DFLASH) {
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+        }
+        if (ud->model->arch == LLM_ARCH_GLM_DSA) {
+            // MLA: one shared compressed KV head -> attention + indexer caches are replicated on every device
+            if (std::regex_match(tensor_name, pattern_kv_cache)) {
+                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+            }
+            // per-head tensors are split by head, consistently with attn_output (axis 0)
+            if (std::regex_match(tensor_name, pattern_attn_q_b_weight)) {
+                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "attn_output.weight");
+            }
+            if (std::regex_match(tensor_name, pattern_attn_k_b_weight) ||
+                    std::regex_match(tensor_name, pattern_attn_v_b_weight)) {
+                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_2, "attn_output.weight");
+            }
+            if (std::regex_match(tensor_name, pattern_ffn_up_shexp_weight) ||
+                    std::regex_match(tensor_name, pattern_ffn_gate_shexp_weight)) {
+                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "ffn_down_shexp.weight");
+            }
+            if (std::regex_match(tensor_name, pattern_ffn_down_shexp_weight)) {
+                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "ffn_down_shexp.weight");
+            }
+            // attn_output.weight -> generic AXIS_0 rule; q_a / kv_a_mqa / norms / indexer / router -> MIRRORED (fallthrough)
         }
         if (ud->model->arch == LLM_ARCH_DEEPSEEK4) {
             if (std::regex_match(tensor_name, pattern_kv_cache) ||
@@ -690,6 +714,22 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                 }
             }
 
+            if (ud->model->arch == LLM_ARCH_GLM_DSA) {
+                // MLA head sizes differ from hparams.n_embd_head_k (which is the compressed KV width); split per MLA head
+                if (std::regex_match(tensor_name, pattern_attn_q_b_weight)) {
+                    GGML_ASSERT(segments.size() == 1);
+                    return {std::lcm<int64_t>(hparams.n_embd_head_k_mla(), blck_size)};
+                }
+                if (std::regex_match(tensor_name, pattern_attn_out_weight)) {
+                    GGML_ASSERT(segments.size() == 1);
+                    return {std::lcm<int64_t>(hparams.n_embd_head_v_mla(), blck_size)};
+                }
+                if (std::regex_match(tensor_name, pattern_attn_k_b_weight) ||
+                        std::regex_match(tensor_name, pattern_attn_v_b_weight)) {
+                    GGML_ASSERT(segments.size() == 1);
+                    return {1}; // whole heads along axis 2
+                }
+            }
             const int64_t granularity_q = std::lcm(n_embd_q, blck_size_perf);
             if (std::regex_match(tensor_name, pattern_q_weight) || std::regex_match(tensor_name, pattern_q_bias)) {
                 GGML_ASSERT(segments.size() == 1);
