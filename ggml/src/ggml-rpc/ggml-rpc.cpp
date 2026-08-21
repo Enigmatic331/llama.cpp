@@ -227,6 +227,13 @@ struct rpc_msg_get_tensor_2d_req {
     uint64_t stride;
 };
 
+// zero-copy allreduce: where a peer may RDMA-write into this server
+struct rpc_zc_hdr {
+    uint64_t base;
+    uint32_t rkey;
+    uint32_t slot;
+};
+
 struct rpc_msg_comm_init_req {
     uint32_t device;
     uint32_t rank;
@@ -1055,6 +1062,9 @@ private:
         size_t                  hslot = 0;
         std::vector<void *>     hmr;      // per peer rank: MR handle of hscratch on that connection
         bool                    zc_disabled = false;
+        std::vector<rpc_zc_hdr> peer_hdr;       // peers' descriptors, exchanged once per communicator
+        bool                    hdr_exchanged = false;
+        uint64_t                zc_stage = 0;   // parity selects the recv slot set (double buffering)
         // profiling (GGML_RPC_COMM_PROFILE=1): accumulated ns per phase, stage count, end of previous stage
         uint64_t                prof[8] = {0};
         uint64_t                prof_n = 0;
@@ -1980,19 +1990,21 @@ bool rpc_server::comm_allreduce(const rpc_msg_comm_allreduce_req & request) {
             GGML_LOG_INFO("[%s] zero-copy allreduce disabled: %s\n", __func__, why);
             state.zc_disabled = true; // decided once per communicator
         } else {
-            const size_t slot = (wire_bytes + 4095) & ~((size_t) 4095);
-            if (!state.hscratch || state.hslot < slot) {
-                for (size_t i = 0; i < state.hmr.size(); i++) {
-                    if (state.hmr[i]) state.peers[i]->rdma_dereg_mr(state.hmr[i]);
-                }
+            // slots are pre-sized (GGML_RPC_ZC_SLOT_MB, default 64) and allocated once, so the peers' descriptors
+            // stay valid for the life of the communicator; layout: [send | recv slots for stage parity 0 (world) | parity 1 (world)]
+            static const size_t zc_slot_min = [] { const char * e = std::getenv("GGML_RPC_ZC_SLOT_MB"); return (size_t) (e ? atoi(e) : 64) << 20; }();
+            size_t slot = state.hslot;
+            if (!state.hscratch) {
+                slot = std::max(zc_slot_min, (wire_bytes + 4095) & ~((size_t) 4095));
                 state.hmr.assign(state.world, nullptr);
-                state.hscratch.reset(ggml_backend_buft_alloc_buffer(hbuft, slot * (state.world + 1)));
+                state.hscratch.reset(ggml_backend_buft_alloc_buffer(hbuft, slot * (1 + 2 * (size_t) state.world)));
                 state.hslot = state.hscratch ? slot : 0;
+                state.hdr_exchanged = false;
                 if (state.hscratch) {
                     void * base = ggml_backend_buffer_get_base(state.hscratch.get());
                     for (uint32_t r = 0; r < state.world && zc; r++) {
                         if (r == state.rank) continue;
-                        state.hmr[r] = state.peers[r]->rdma_reg_mr(base, slot * (state.world + 1));
+                        state.hmr[r] = state.peers[r]->rdma_reg_mr(base, slot * (1 + 2 * (size_t) state.world));
                         if (state.hmr[r] == nullptr) zc = false;
                     }
                 } else {
@@ -2003,6 +2015,14 @@ bool rpc_server::comm_allreduce(const rpc_msg_comm_allreduce_req & request) {
                     state.zc_disabled = true;
                 }
             }
+        }
+        if (zc && wire_bytes > state.hslot) {
+            static bool warned = false;
+            if (!warned) {
+                GGML_LOG_WARN("[%s] partial (%zu bytes) larger than the zero-copy slot (%zu): staged path for such stages (raise GGML_RPC_ZC_SLOT_MB)\n", __func__, wire_bytes, state.hslot);
+                warned = true;
+            }
+            zc = false;
         }
         if (zc) {
             static bool announced = false;
@@ -2033,19 +2053,23 @@ bool rpc_server::comm_allreduce(const rpc_msg_comm_allreduce_req & request) {
             ggml_backend_synchronize(backend);
             pnow(2);
             // 2) descriptor exchange (where each peer may write, with which key); lower rank sends first
-            struct zc_hdr { uint64_t base; uint32_t rkey; uint32_t slot; };
-            std::vector<zc_hdr> peer_hdr(state.world);
-            for (uint32_t r = 0; r < state.world; r++) {
-                if (r == state.rank) continue;
-                zc_hdr mine = { (uint64_t)(uintptr_t) hbase, state.peers[r]->rdma_mr_rkey(state.hmr[r]), (uint32_t) slot };
-                bool ok;
-                if (state.rank < r) {
-                    ok = state.peers[r]->send_data(&mine, sizeof(mine)) && state.peers[r]->recv_data(&peer_hdr[r], sizeof(zc_hdr));
-                } else {
-                    ok = state.peers[r]->recv_data(&peer_hdr[r], sizeof(zc_hdr)) && state.peers[r]->send_data(&mine, sizeof(mine));
+            if (!state.hdr_exchanged) {
+                state.peer_hdr.assign(state.world, rpc_zc_hdr{});
+                for (uint32_t r = 0; r < state.world; r++) {
+                    if (r == state.rank) continue;
+                    rpc_zc_hdr mine = { (uint64_t)(uintptr_t) hbase, state.peers[r]->rdma_mr_rkey(state.hmr[r]), (uint32_t) slot };
+                    bool ok;
+                    if (state.rank < r) {
+                        ok = state.peers[r]->send_data(&mine, sizeof(mine)) && state.peers[r]->recv_data(&state.peer_hdr[r], sizeof(rpc_zc_hdr));
+                    } else {
+                        ok = state.peers[r]->recv_data(&state.peer_hdr[r], sizeof(rpc_zc_hdr)) && state.peers[r]->send_data(&mine, sizeof(mine));
+                    }
+                    if (!ok) return false;
                 }
-                if (!ok) return false;
+                state.hdr_exchanged = true;
             }
+            const std::vector<rpc_zc_hdr> & peer_hdr = state.peer_hdr;
+            const uint32_t par = (uint32_t) (state.zc_stage & 1); // recv slot set for this stage
             if (state.world >= 3 && wire_bf16) {
                 // ---- reduce-scatter + all-gather: each peer receives 1/N of the partial twice instead of all of it once ----
                 const uint32_t W   = state.world;
@@ -2081,7 +2105,7 @@ bool rpc_server::comm_allreduce(const rpc_msg_comm_allreduce_req & request) {
                 // phase 1: write segment p of my partial into peer p
                 for (uint32_t p = 0; p < W; p++) {
                     if (p == me || seg_len(p) == 0) continue;
-                    const uint64_t remote = peer_hdr[p].base + (uint64_t)(1 + me) * peer_hdr[p].slot + (uint64_t) seg_lo(p) * esz;
+                    const uint64_t remote = peer_hdr[p].base + (uint64_t)(1 + par * W + me) * peer_hdr[p].slot + (uint64_t) seg_lo(p) * esz;
                     if (!state.peers[p]->rdma_write_imm(state.hmr[p], hbase + (size_t) seg_lo(p) * esz, (size_t) seg_len(p) * esz, remote, peer_hdr[p].rkey, me, /*wait=*/false)) {
                         return false;
                     }
@@ -2102,7 +2126,7 @@ bool rpc_server::comm_allreduce(const rpc_msg_comm_allreduce_req & request) {
                     ggml_tensor * mine = dst_1d(seg_lo(me), seg_len(me));
                     for (uint32_t p = 0; p < W; p++) {
                         if (p == me) continue;
-                        ggml_tensor * in  = host_1d(GGML_TYPE_BF16, (size_t)(1 + p) * slot + (size_t) seg_lo(me) * esz, seg_len(me));
+                        ggml_tensor * in  = host_1d(GGML_TYPE_BF16, (size_t)(1 + par * W + p) * slot + (size_t) seg_lo(me) * esz, seg_len(me));
                         ggml_tensor * tmp = dev_1d((size_t) p * (size_t) seg * ggml_type_size(t_dst->type), seg_len(me));
                         compute_nodes(new_cpy_node(in, tmp), add_node(mine, tmp));
                     }
@@ -2114,7 +2138,7 @@ bool rpc_server::comm_allreduce(const rpc_msg_comm_allreduce_req & request) {
                 }
                 for (uint32_t p = 0; p < W; p++) {
                     if (p == me || seg_len(me) == 0) continue;
-                    const uint64_t remote = peer_hdr[p].base + (uint64_t)(1 + me) * peer_hdr[p].slot + (uint64_t) seg_lo(me) * esz;
+                    const uint64_t remote = peer_hdr[p].base + (uint64_t)(1 + par * W + me) * peer_hdr[p].slot + (uint64_t) seg_lo(me) * esz;
                     if (!state.peers[p]->rdma_write_imm(state.hmr[p], hbase + (size_t) seg_lo(me) * esz, (size_t) seg_len(me) * esz, remote, peer_hdr[p].rkey, me, /*wait=*/false)) {
                         return false;
                     }
@@ -2128,7 +2152,7 @@ bool rpc_server::comm_allreduce(const rpc_msg_comm_allreduce_req & request) {
                     uint32_t imm = 0;
                     if (!state.peers[p]->rdma_wait_imm(&imm)) return false;
                     // the reduced segment p now sits in recv slot p: cast-copy it into place
-                    ggml_tensor * in  = host_1d(GGML_TYPE_BF16, (size_t)(1 + p) * slot + (size_t) seg_lo(p) * esz, seg_len(p));
+                    ggml_tensor * in  = host_1d(GGML_TYPE_BF16, (size_t)(1 + par * W + p) * slot + (size_t) seg_lo(p) * esz, seg_len(p));
                     ggml_tensor * out = dst_1d(seg_lo(p), seg_len(p));
                     compute_nodes(new_cpy_node(in, out), nullptr);
                 }
@@ -2137,7 +2161,7 @@ bool rpc_server::comm_allreduce(const rpc_msg_comm_allreduce_req & request) {
             // 3) write our partial into every peer's recv slot reserved for our rank
             for (uint32_t r = 0; r < state.world; r++) {
                 if (r == state.rank) continue;
-                const uint64_t remote = peer_hdr[r].base + (uint64_t)(1 + state.rank) * peer_hdr[r].slot;
+                const uint64_t remote = peer_hdr[r].base + (uint64_t)(1 + par * state.world + state.rank) * peer_hdr[r].slot;
                 if (!state.peers[r]->rdma_write_imm(state.hmr[r], hbase, wire_bytes, remote, peer_hdr[r].rkey, state.rank, /*wait=*/false)) {
                     return false;
                 }
@@ -2158,7 +2182,7 @@ bool rpc_server::comm_allreduce(const rpc_msg_comm_allreduce_req & request) {
             // 5) accumulate the peers' partials in place (the GPU reads the pinned slots directly)
             for (uint32_t r = 0; r < state.world; r++) {
                 if (r == state.rank) continue;
-                ggml_tensor * t_in = host_tensor(wire_bf16 ? GGML_TYPE_BF16 : GGML_TYPE_F32, (size_t)(1 + r) * slot);
+                ggml_tensor * t_in = host_tensor(wire_bf16 ? GGML_TYPE_BF16 : GGML_TYPE_F32, (size_t)(1 + par * state.world + r) * slot);
                 ggml_tensor * t_red = ggml_new_tensor_4d(ctx, t_dst->type, t_dst->ne[0], t_dst->ne[1], t_dst->ne[2], t_dst->ne[3]);
                 t_red->op     = GGML_OP_ADD;
                 t_red->src[0] = t_dst;
@@ -2176,6 +2200,7 @@ bool rpc_server::comm_allreduce(const rpc_msg_comm_allreduce_req & request) {
                 }
             }
             }
+            state.zc_stage++;
             if (prof_on) {
                 pnow(6);
                 auto ns = [&](int a, int b) { return (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(pt[b] - pt[a]).count(); };
