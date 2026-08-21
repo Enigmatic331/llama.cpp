@@ -44,6 +44,7 @@ static const char * RPC_DEBUG = std::getenv("GGML_RPC_DEBUG");
 #ifdef GGML_RPC_RDMA
 static constexpr size_t RDMA_CHUNK    = 256 * 1024;   // 256 KiB per send/recv (fits default 8 MiB memlock)
 static constexpr int    RDMA_RX_DEPTH = 24;            // pre-posted recv ring: 24 × 256 KiB = 6 MiB
+static constexpr int    RDMA_TX_DEPTH = 16;            // send ring: up to 16 × 256 KiB in flight (must stay < RDMA_RX_DEPTH)
 static constexpr size_t RDMA_GID_SIZE = 16;            // RoCE GID / IB GID is always 16 bytes
 using rdma_gid_t = std::array<uint8_t, RDMA_GID_SIZE>;
 
@@ -65,6 +66,9 @@ struct rdma_conn {
 
     uint8_t * rx_slot(int i) const {
         return static_cast<uint8_t *>(rx_buf) + static_cast<size_t>(i) * RDMA_CHUNK;
+    }
+    uint8_t * tx_slot(int i) const {
+        return static_cast<uint8_t *>(tx_buf) + static_cast<size_t>(i) * RDMA_CHUNK;
     }
 
     bool post_rx(int i) {
@@ -296,7 +300,7 @@ bool socket_t::impl::rdma_probe() {
     rdma->pd = ibv_alloc_pd(ibctx);
     if (!rdma->pd) return false;
 
-    rdma->scq = ibv_create_cq(ibctx, 16, nullptr, nullptr, 0);
+    rdma->scq = ibv_create_cq(ibctx, RDMA_TX_DEPTH + 4, nullptr, nullptr, 0);
     rdma->rcq = ibv_create_cq(ibctx, RDMA_RX_DEPTH + 4, nullptr, nullptr, 0);
     if (!rdma->scq || !rdma->rcq) return false;
 
@@ -304,7 +308,7 @@ bool socket_t::impl::rdma_probe() {
     qia.send_cq = rdma->scq;
     qia.recv_cq = rdma->rcq;
     qia.qp_type = IBV_QPT_RC;
-    qia.cap.max_send_wr     = 4;
+    qia.cap.max_send_wr     = RDMA_TX_DEPTH + 4;
     qia.cap.max_recv_wr     = RDMA_RX_DEPTH + 4;
     qia.cap.max_send_sge    = 1;
     qia.cap.max_recv_sge    = 1;
@@ -314,11 +318,11 @@ bool socket_t::impl::rdma_probe() {
     if (!rdma->qp) return false;
     rdma->max_inline = qia.cap.max_inline_data;
 
-    rdma->tx_buf = aligned_alloc(4096, RDMA_CHUNK);
+    rdma->tx_buf = aligned_alloc(4096, static_cast<size_t>(RDMA_TX_DEPTH) * RDMA_CHUNK);
     rdma->rx_buf = aligned_alloc(4096, static_cast<size_t>(RDMA_RX_DEPTH) * RDMA_CHUNK);
     if (!rdma->tx_buf || !rdma->rx_buf) return false;
 
-    rdma->tx_mr = ibv_reg_mr(rdma->pd, rdma->tx_buf, RDMA_CHUNK, IBV_ACCESS_LOCAL_WRITE);
+    rdma->tx_mr = ibv_reg_mr(rdma->pd, rdma->tx_buf, static_cast<size_t>(RDMA_TX_DEPTH) * RDMA_CHUNK, IBV_ACCESS_LOCAL_WRITE);
     rdma->rx_mr = ibv_reg_mr(rdma->pd, rdma->rx_buf, static_cast<size_t>(RDMA_RX_DEPTH) * RDMA_CHUNK,
                            IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
     if (!rdma->tx_mr || !rdma->rx_mr) return false;
@@ -427,33 +431,41 @@ bool socket_t::impl::rdma_send(const void * data, size_t size) {
     rdma_conn * c = rdma.get();
     const uint8_t * src = (const uint8_t *)data;
     size_t rem = size;
-    while (rem > 0) {
-        size_t chunk = std::min(rem, RDMA_CHUNK);
-
-        struct ibv_sge sge = {};
-        struct ibv_send_wr wr = {}, * bad = nullptr;
-        wr.opcode  = IBV_WR_SEND;
-        wr.sg_list = &sge;
-        wr.num_sge = 1;
-
-        if (chunk <= c->max_inline) {
-            sge.addr   = (uintptr_t)src;
-            sge.length = chunk;
-            wr.send_flags = IBV_SEND_SIGNALED | IBV_SEND_INLINE;
-        } else {
-            memcpy(c->tx_buf, src, chunk);
-            sge.addr   = (uintptr_t)c->tx_buf;
-            sge.length = chunk;
-            sge.lkey   = c->tx_mr->lkey;
-            wr.send_flags = IBV_SEND_SIGNALED;
+    // Keep up to RDMA_TX_DEPTH chunks in flight (each in its own registered tx slot) and drain
+    // completions as they arrive, instead of waiting for every 256 KiB chunk before posting the
+    // next one. The receiver pre-posts RDMA_RX_DEPTH > RDMA_TX_DEPTH buffers, so no RNR occurs.
+    int in_flight = 0;
+    int slot      = 0;
+    while (rem > 0 || in_flight > 0) {
+        if (rem > 0 && in_flight < RDMA_TX_DEPTH) {
+            size_t chunk = std::min(rem, RDMA_CHUNK);
+            struct ibv_sge sge = {};
+            struct ibv_send_wr wr = {}, * bad = nullptr;
+            wr.opcode  = IBV_WR_SEND;
+            wr.sg_list = &sge;
+            wr.num_sge = 1;
+            if (chunk <= c->max_inline) {
+                sge.addr   = (uintptr_t)src;
+                sge.length = chunk;
+                wr.send_flags = IBV_SEND_SIGNALED | IBV_SEND_INLINE;
+            } else {
+                uint8_t * buf = c->tx_slot(slot);
+                memcpy(buf, src, chunk);
+                sge.addr   = (uintptr_t)buf;
+                sge.length = chunk;
+                sge.lkey   = c->tx_mr->lkey;
+                wr.send_flags = IBV_SEND_SIGNALED;
+                slot = (slot + 1) % RDMA_TX_DEPTH;
+            }
+            if (ibv_post_send(c->qp, &wr, &bad) != 0) return false;
+            src += chunk;
+            rem -= chunk;
+            in_flight++;
+            continue;
         }
-
-        if (ibv_post_send(c->qp, &wr, &bad) != 0) return false;
         struct ibv_wc wc;
         if (!rdma_poll(c->scq, &wc)) return false;
-
-        src += chunk;
-        rem -= chunk;
+        in_flight--;
     }
     return true;
 }
