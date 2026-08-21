@@ -1625,7 +1625,8 @@ ggml_tensor * rpc_server::create_node(uint64_t id,
         return nullptr;
     }
     if (result->buffer == nullptr && result->data != nullptr) {
-        GGML_LOG_ERROR("[%s] invalid data ptr", __func__);
+        GGML_LOG_ERROR("[%s] invalid data ptr (tensor %s op=%s type=%s rpc_buffer=%" PRIu64 " data=%" PRIu64 ")\n", __func__,
+                       result->name, ggml_op_name(result->op), ggml_type_name(result->type), (uint64_t) tensor->buffer, (uint64_t) tensor->data);
         return nullptr;
     }
     tensor_map[id] = result;

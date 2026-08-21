@@ -2401,7 +2401,13 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
 
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
-        GGML_LOG_ERROR("%s: %s failed\n", __func__, ggml_op_desc(dst));
+        GGML_LOG_ERROR("%s: %s failed (dst %s ne=[%ld,%ld,%ld,%ld] nb=[%zu,%zu,%zu,%zu] data=%p)\n", __func__, ggml_op_desc(dst),
+                       dst->name, (long) dst->ne[0], (long) dst->ne[1], (long) dst->ne[2], (long) dst->ne[3], dst->nb[0], dst->nb[1], dst->nb[2], dst->nb[3], dst->data);
+        for (int i = 0; i < GGML_MAX_SRC && dst->src[i]; i++) {
+            const ggml_tensor * t = dst->src[i];
+            GGML_LOG_ERROR("    src%d %s %s ne=[%ld,%ld,%ld,%ld] nb=[%zu,%zu,%zu,%zu] data=%p view_src=%p offs=%zu\n", i, t->name, ggml_type_name(t->type),
+                           (long) t->ne[0], (long) t->ne[1], (long) t->ne[2], (long) t->ne[3], t->nb[0], t->nb[1], t->nb[2], t->nb[3], t->data, (void *) t->view_src, t->view_offs);
+        }
         CUDA_CHECK(err);
     }
 

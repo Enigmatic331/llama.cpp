@@ -21,6 +21,8 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include <sstream>
+#include <vector>
 
 // normalized mean squared error = mse(a, b) / mse(a, 0)
 static double nmse(const std::vector<float> & a, const std::vector<float> & b) {
@@ -65,7 +67,7 @@ static void set_tensor_data(struct ggml_tensor * tensor, void * userdata) {
 }
 
 static void usage(char ** argv) {
-    printf("Usage: %s [-a/--arch arch] [-s/--seed seed] [-v/--verbose]\n", argv[0]);
+    printf("Usage: %s [-a/--arch arch] [-s/--seed seed] [-v/--verbose] [--rpc host:port[,host:port]]\n", argv[0]);
 }
 
 static std::vector<llama_token> get_tokens(const uint32_t n_tokens, const uint32_t n_vocab, const size_t seed){
@@ -115,6 +117,10 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe) {
         n_embd = 128;
         n_head = 1;
         n_ff   = 192;
+        if (arch == LLM_ARCH_GLM_DSA) {
+            n_ff   = 384; // 3 x 128 so TP=3 expert shards are equal and non-empty
+            n_head = 12; // >1 so the per-head MLA tensor split (-sm tensor) is exercised; 12 keeps TP=2/3 shards large enough for the CUDA FA kernels
+        }
     } else if (arch == LLM_ARCH_NEMOTRON_H || arch == LLM_ARCH_NEMOTRON_H_MOE) {
         n_layer = 3;
     } else if (arch == LLM_ARCH_CHAMELEON) {
@@ -162,7 +168,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe) {
         ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, n_head_per_layer);
     } else {
         ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT, n_head);
-        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, arch == LLM_ARCH_DEEPSEEK4 ? uint32_t(1) : n_head);
+        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV, (arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_GLM_DSA) ? uint32_t(1) : n_head); // MLA: single compressed KV head
     }
 
     ms.add_kv(LLM_KV_ATTENTION_MAX_ALIBI_BIAS, 8.0f);
@@ -215,8 +221,9 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe) {
 
     // MSA requires one indexer head per GQA (KV) head, unlike the DSA archs where the
     // indexer head count is independent of the main attention head count.
-    ms.add_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT,   arch == LLM_ARCH_MINIMAX_M3 || arch == LLM_ARCH_DEEPSEEK4 ? n_head : uint32_t(1));
-    ms.add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH,   uint32_t(64));
+    // GLM_DSA: use the real GLM-5.x indexer shape (128 x 32) so the CUDA fused kernel applies (RPC servers cannot fall back to CPU)
+    ms.add_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT,   arch == LLM_ARCH_MINIMAX_M3 || arch == LLM_ARCH_DEEPSEEK4 ? n_head : arch == LLM_ARCH_GLM_DSA ? uint32_t(32) : uint32_t(1));
+    ms.add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH,   arch == LLM_ARCH_GLM_DSA ? uint32_t(128) : uint32_t(64));
     ms.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K,        uint32_t(8));
     ms.add_kv(LLM_KV_ATTENTION_INDEXER_BLOCK_SIZE,   uint32_t(4));
     ms.add_kv(LLM_KV_ATTENTION_INDEXER_LOCAL_BLOCKS, uint32_t(1));
@@ -707,8 +714,20 @@ int main(int argc, char ** argv) {
     size_t seed = rd();
     ggml_log_level log_level = GGML_LOG_LEVEL_ERROR;
     std::string out;
+    std::vector<std::string> rpc_servers;
 
     for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--rpc") == 0) {
+            if (i + 1 < argc) {
+                std::stringstream ss(argv[++i]);
+                std::string ep;
+                while (std::getline(ss, ep, ',')) { if (!ep.empty()) rpc_servers.push_back(ep); }
+            } else {
+                usage(argv);
+                return 1;
+            }
+            continue;
+        }
         if (strcmp(argv[i], "-a") == 0 || strcmp(argv[i], "--arch") == 0) {
             if (i + 1 < argc) {
                 const std::string arch_name = argv[++i];
@@ -744,6 +763,20 @@ int main(int argc, char ** argv) {
         }
     }
     printf("%s: using seed %zu\n", __func__, seed);
+    if (!rpc_servers.empty()) {
+        ggml_backend_load_all();
+        ggml_backend_reg_t rpc_reg = ggml_backend_reg_by_name("RPC");
+        if (!rpc_reg) { fprintf(stderr, "RPC backend not available\n"); return 1; }
+        typedef ggml_backend_reg_t (*add_server_t)(const char * endpoint);
+        auto add_server = (add_server_t) ggml_backend_reg_get_proc_address(rpc_reg, "ggml_backend_rpc_add_server");
+        if (!add_server) { fprintf(stderr, "ggml_backend_rpc_add_server not found\n"); return 1; }
+        for (const auto & ep : rpc_servers) {
+            ggml_backend_reg_t reg = add_server(ep.c_str());
+            if (!reg) { fprintf(stderr, "failed to add RPC server %s\n", ep.c_str()); return 1; }
+            ggml_backend_register(reg);
+            printf("%s: registered RPC server %s\n", __func__, ep.c_str());
+        }
+    }
 
     try {
         if (!out.empty()) {
