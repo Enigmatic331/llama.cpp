@@ -1238,7 +1238,13 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
                     }
                 }
                 if (!split_internal_offset) {
-                    t_ij->view_offs = t_ij->view_offs * ne[split_dim]/tensor->ne[split_dim];
+                    // Only the part of the offset that moves along the split axis scales with this device's share of that axis.
+                    // The remainder below one stride of the split axis addresses data INSIDE a single split element
+                    // (e.g. the RoPE slice of an attention head when q is split by heads) and must be preserved as is.
+                    const size_t nb_split = tensor->nb[split_dim];
+                    const size_t intra    = nb_split > 0 ? t_ij->view_offs % nb_split : 0;
+                    const size_t along    = t_ij->view_offs - intra;
+                    t_ij->view_offs = along * ne[split_dim]/tensor->ne[split_dim] + intra;
                 }
             }
         }
