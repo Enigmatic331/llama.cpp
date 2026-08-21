@@ -2046,6 +2046,93 @@ bool rpc_server::comm_allreduce(const rpc_msg_comm_allreduce_req & request) {
                 }
                 if (!ok) return false;
             }
+            if (state.world >= 3 && wire_bf16) {
+                // ---- reduce-scatter + all-gather: each peer receives 1/N of the partial twice instead of all of it once ----
+                const uint32_t W   = state.world;
+                const uint32_t me  = state.rank;
+                const int64_t  seg = (ne + (int64_t) W - 1) / (int64_t) W;            // elements per segment
+                auto seg_lo  = [&](uint32_t i) { return std::min<int64_t>(ne, (int64_t) i * seg); };
+                auto seg_len = [&](uint32_t i) { return std::min<int64_t>(ne, (int64_t) (i + 1) * seg) - seg_lo(i); };
+                auto host_1d = [&](ggml_type type, size_t byte_off, int64_t n) {
+                    ggml_tensor * t = ggml_new_tensor_1d(ctx, type, n);
+                    t->buffer = state.hscratch.get();
+                    t->data   = hbase + byte_off;
+                    return t;
+                };
+                auto dst_1d = [&](int64_t el_off, int64_t n) {
+                    ggml_tensor * t = ggml_new_tensor_1d(ctx, t_dst->type, n);
+                    t->buffer = t_dst->buffer;
+                    t->data   = (char *) t_dst->data + (size_t) el_off * ggml_type_size(t_dst->type);
+                    return t;
+                };
+                auto dev_1d = [&](size_t byte_off, int64_t n) {
+                    ggml_tensor * t = ggml_new_tensor_1d(ctx, t_dst->type, n);
+                    t->buffer = state.scratch.get();
+                    t->data   = scratch_base + byte_off;
+                    return t;
+                };
+                auto add_node = [&](ggml_tensor * a, ggml_tensor * b) {
+                    ggml_tensor * t = ggml_new_tensor_1d(ctx, a->type, a->ne[0]);
+                    t->op = GGML_OP_ADD; t->src[0] = a; t->src[1] = b; t->buffer = a->buffer; t->data = a->data; t->flags |= GGML_TENSOR_FLAG_COMPUTE;
+                    return t;
+                };
+                const size_t esz = ggml_type_size(GGML_TYPE_BF16);
+                pnow(3);
+                // phase 1: write segment p of my partial into peer p
+                for (uint32_t p = 0; p < W; p++) {
+                    if (p == me || seg_len(p) == 0) continue;
+                    const uint64_t remote = peer_hdr[p].base + (uint64_t)(1 + me) * peer_hdr[p].slot + (uint64_t) seg_lo(p) * esz;
+                    if (!state.peers[p]->rdma_write_imm(state.hmr[p], hbase + (size_t) seg_lo(p) * esz, (size_t) seg_len(p) * esz, remote, peer_hdr[p].rkey, me, /*wait=*/false)) {
+                        return false;
+                    }
+                }
+                for (uint32_t p = 0; p < W; p++) {
+                    if (p == me || seg_len(p) == 0) continue;
+                    if (!state.peers[p]->rdma_write_wait()) return false;
+                }
+                pnow(4);
+                for (uint32_t p = 0; p < W; p++) {
+                    if (p == me || seg_len(me) == 0) continue;
+                    uint32_t imm = 0;
+                    if (!state.peers[p]->rdma_wait_imm(&imm)) return false;
+                }
+                pnow(5);
+                // reduce my segment: t_dst[seg me] += sum over peers of their segment (bf16 in recv slot p)
+                if (seg_len(me) > 0) {
+                    ggml_tensor * mine = dst_1d(seg_lo(me), seg_len(me));
+                    for (uint32_t p = 0; p < W; p++) {
+                        if (p == me) continue;
+                        ggml_tensor * in  = host_1d(GGML_TYPE_BF16, (size_t)(1 + p) * slot + (size_t) seg_lo(me) * esz, seg_len(me));
+                        ggml_tensor * tmp = dev_1d((size_t) p * (size_t) seg * ggml_type_size(t_dst->type), seg_len(me));
+                        compute_nodes(new_cpy_node(in, tmp), add_node(mine, tmp));
+                    }
+                    ggml_backend_synchronize(backend);
+                    // phase 2: broadcast my reduced segment (as bf16, via my send slot) to every peer
+                    ggml_tensor * out = host_1d(GGML_TYPE_BF16, (size_t) seg_lo(me) * esz, seg_len(me));
+                    compute_nodes(new_cpy_node(mine, out), nullptr);
+                    ggml_backend_synchronize(backend);
+                }
+                for (uint32_t p = 0; p < W; p++) {
+                    if (p == me || seg_len(me) == 0) continue;
+                    const uint64_t remote = peer_hdr[p].base + (uint64_t)(1 + me) * peer_hdr[p].slot + (uint64_t) seg_lo(me) * esz;
+                    if (!state.peers[p]->rdma_write_imm(state.hmr[p], hbase + (size_t) seg_lo(me) * esz, (size_t) seg_len(me) * esz, remote, peer_hdr[p].rkey, me, /*wait=*/false)) {
+                        return false;
+                    }
+                }
+                for (uint32_t p = 0; p < W; p++) {
+                    if (p == me || seg_len(me) == 0) continue;
+                    if (!state.peers[p]->rdma_write_wait()) return false;
+                }
+                for (uint32_t p = 0; p < W; p++) {
+                    if (p == me || seg_len(p) == 0) continue;
+                    uint32_t imm = 0;
+                    if (!state.peers[p]->rdma_wait_imm(&imm)) return false;
+                    // the reduced segment p now sits in recv slot p: cast-copy it into place
+                    ggml_tensor * in  = host_1d(GGML_TYPE_BF16, (size_t)(1 + p) * slot + (size_t) seg_lo(p) * esz, seg_len(p));
+                    ggml_tensor * out = dst_1d(seg_lo(p), seg_len(p));
+                    compute_nodes(new_cpy_node(in, out), nullptr);
+                }
+            } else {
             pnow(3);
             // 3) write our partial into every peer's recv slot reserved for our rank
             for (uint32_t r = 0; r < state.world; r++) {
@@ -2087,6 +2174,7 @@ bool rpc_server::comm_allreduce(const rpc_msg_comm_allreduce_req & request) {
                     t_red->src[1] = t_in;
                     compute_nodes(t_red, nullptr);
                 }
+            }
             }
             if (prof_on) {
                 pnow(6);
