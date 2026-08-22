@@ -2185,6 +2185,91 @@ bool rpc_server::comm_allreduce(const rpc_msg_comm_allreduce_req & request) {
                 if (rsag_pipe_kb > 0) { std::ifstream f("/dev/shm/rsag_kb"); if (f) { long v = -1; f >> v; if (v >= 0) pipe_kb = v; } }
                 const int64_t chunk_elems = pipe_kb > 0 ? std::max<int64_t>(1, (pipe_kb << 10) / (int64_t) esz) : 0;
                 pnow(3);
+                if (chunk_elems > 0) {
+                    // ---- STAGE B: fully chunk-pipelined reduce-scatter + all-gather ----
+                    // Chunk every segment so phase-1 reduce-scatter (network in), the GPU reduce,
+                    // and phase-2 all-gather (network out) overlap: while chunk c's reduced slice is
+                    // written out, chunk c+1's contributions are still arriving and being summed.
+                    const int64_t CE   = chunk_elems;
+                    const size_t  tsz  = ggml_type_size(t_dst->type);
+                    const int     MAXC = 8;   // per QP: phase1(nC)+phase2(nC) sends/recvs <= 2*MAXC, under TX(20)/RX(24) depth
+                    auto nchunks   = [&](int64_t L) -> int { if (L <= 0) return 0; int n = (int)((L + CE - 1) / CE); return n > MAXC ? MAXC : n; };
+                    auto seg_piece = [&](int64_t L) -> int64_t { int n = nchunks(L); return n > 0 ? (L + n - 1) / n : 0; };
+                    // reduce+cast chunk [a,a+n) of MY segment: sum peers' phase-1 contributions, cast to bf16 send buffer
+                    auto reduce_cast = [&](int64_t a, int64_t n) {
+                        ggml_tensor * mine = dst_1d(a, n);
+                        for (uint32_t p = 0; p < W; p++) {
+                            if (p == me) continue;
+                            ggml_tensor * in  = host_1d(GGML_TYPE_BF16, (size_t)(1 + par * W + p) * slot + (size_t) a * esz, n);
+                            ggml_tensor * tmp = dev_1d((size_t) p * (size_t) seg * tsz, n);
+                            compute_nodes(new_cpy_node(in, tmp), add_node(mine, tmp));
+                        }
+                        ggml_tensor * out = host_1d(GGML_TYPE_BF16, (size_t) a * esz, n);
+                        compute_nodes(new_cpy_node(mine, out), nullptr);
+                    };
+                    // phase 1 SEND: my contribution to every peer's segment, chunked, all posted async (reaped at end)
+                    for (uint32_t p = 0; p < W; p++) {
+                        if (p == me || seg_len(p) == 0) continue;
+                        const int64_t pn = seg_len(p), pp = seg_piece(pn); const int pC = nchunks(pn);
+                        for (int c = 0; c < pC; c++) {
+                            const int64_t a = seg_lo(p) + (int64_t) c * pp;
+                            const int64_t n = std::min<int64_t>(pp, seg_lo(p) + pn - a);
+                            const uint64_t remote = peer_hdr[p].base + (uint64_t)(1 + par * W + me) * peer_hdr[p].slot + (uint64_t) a * esz;
+                            if (!state.peers[p]->rdma_write_imm(state.hmr[p], hbase + (size_t) a * esz, (size_t) n * esz, remote, peer_hdr[p].rkey, me, /*wait=*/false)) {
+                                return false;
+                            }
+                        }
+                    }
+                    pnow(4);
+                    // pipeline over MY segment's chunks: recv phase-1 (all peers) -> reduce/cast -> send phase-2
+                    const int64_t myn = seg_len(me);
+                    const int     nC  = nchunks(myn);
+                    const int64_t mp  = seg_piece(myn);
+                    auto myclo  = [&](int c) { return seg_lo(me) + (int64_t) c * mp; };
+                    auto myclen = [&](int c) { return std::min<int64_t>(mp, seg_lo(me) + myn - myclo(c)); };
+                    auto recv_p1 = [&]() -> bool {   // one chunk of my segment from every peer (in-order per QP)
+                        for (uint32_t p = 0; p < W; p++) {
+                            if (p == me) continue;
+                            uint32_t imm = 0;
+                            if (!state.peers[p]->rdma_wait_imm(&imm)) return false;
+                        }
+                        return true;
+                    };
+                    pnow(5);
+                    if (nC > 0) { if (!recv_p1()) return false; reduce_cast(myclo(0), myclen(0)); ggml_backend_synchronize(backend); }
+                    for (int c = 0; c < nC; c++) {
+                        // post phase-2 send of chunk c (async); reads bf16 send buffer chunk c (synced below/prime)
+                        for (uint32_t p = 0; p < W; p++) {
+                            if (p == me) continue;
+                            const uint64_t remote = peer_hdr[p].base + (uint64_t)(1 + par * W + me) * peer_hdr[p].slot + (uint64_t) myclo(c) * esz;
+                            if (!state.peers[p]->rdma_write_imm(state.hmr[p], hbase + (size_t) myclo(c) * esz, (size_t) myclen(c) * esz, remote, peer_hdr[p].rkey, me, /*wait=*/false)) {
+                                return false;
+                            }
+                        }
+                        // overlap: recv + reduce/cast chunk c+1 while chunk c's phase-2 write flies on the wire
+                        if (c + 1 < nC) { if (!recv_p1()) return false; reduce_cast(myclo(c + 1), myclen(c + 1)); ggml_backend_synchronize(backend); }
+                    }
+                    // reap ALL my send completions per peer: phase-1 (nchunks(seg_p)) + phase-2 (nC)
+                    for (uint32_t p = 0; p < W; p++) {
+                        if (p == me) continue;
+                        const int sends = (seg_len(p) > 0 ? nchunks(seg_len(p)) : 0) + (myn > 0 ? nC : 0);
+                        for (int i = 0; i < sends; i++) if (!state.peers[p]->rdma_write_wait()) return false;
+                    }
+                    // phase 2 RECV: peers' reduced segments, chunked, cast into place (in-order per QP)
+                    for (uint32_t p = 0; p < W; p++) {
+                        if (p == me || seg_len(p) == 0) continue;
+                        const int64_t pn = seg_len(p), pp = seg_piece(pn); const int pC = nchunks(pn);
+                        for (int c = 0; c < pC; c++) {
+                            const int64_t a = seg_lo(p) + (int64_t) c * pp;
+                            const int64_t n = std::min<int64_t>(pp, seg_lo(p) + pn - a);
+                            uint32_t imm = 0;
+                            if (!state.peers[p]->rdma_wait_imm(&imm)) return false;
+                            ggml_tensor * in  = host_1d(GGML_TYPE_BF16, (size_t)(1 + par * W + p) * slot + (size_t) a * esz, n);
+                            ggml_tensor * out = dst_1d(a, n);
+                            compute_nodes(new_cpy_node(in, out), nullptr);
+                        }
+                    }
+                } else {
                 // phase 1: write segment p of my partial into peer p
                 for (uint32_t p = 0; p < W; p++) {
                     if (p == me || seg_len(p) == 0) continue;
@@ -2204,66 +2289,6 @@ bool rpc_server::comm_allreduce(const rpc_msg_comm_allreduce_req & request) {
                     if (!state.peers[p]->rdma_wait_imm(&imm)) return false;
                 }
                 pnow(5);
-                if (chunk_elems > 0) {
-                    // ---- pipelined RS+AG: overlap chunk c+1 GPU reduce/cast with chunk c phase-2 network ----
-                    const int64_t CE   = chunk_elems;
-                    const size_t  tsz  = ggml_type_size(t_dst->type);
-                    const int     MAXC = 16;            // cap chunks/segment: each is one recv WR at the peer (rx_depth=24), +1 for phase-1
-                    // chunk count for a segment of L elems; identical on sender (L=seg me) and receiver (L=seg p) so the imm handshake matches
-                    auto nchunks = [&](int64_t L) -> int { if (L <= 0) return 0; int n = (int)((L + CE - 1) / CE); return n > MAXC ? MAXC : n; };
-                    auto reduce_cast = [&](int64_t clo, int64_t clen) {
-                        ggml_tensor * mine = dst_1d(clo, clen);
-                        for (uint32_t p = 0; p < W; p++) {
-                            if (p == me) continue;
-                            ggml_tensor * in  = host_1d(GGML_TYPE_BF16, (size_t)(1 + par * W + p) * slot + (size_t) clo * esz, clen);
-                            ggml_tensor * tmp = dev_1d((size_t) p * (size_t) seg * tsz, clen);
-                            compute_nodes(new_cpy_node(in, tmp), add_node(mine, tmp));
-                        }
-                        ggml_tensor * out = host_1d(GGML_TYPE_BF16, (size_t) clo * esz, clen);
-                        compute_nodes(new_cpy_node(mine, out), nullptr);
-                    };
-                    const int64_t myn   = seg_len(me);
-                    const int     nC    = nchunks(myn);
-                    const int64_t piece = nC > 0 ? (myn + nC - 1) / nC : 0;
-                    auto myclo  = [&](int c) { return seg_lo(me) + (int64_t) c * piece; };
-                    auto myclen = [&](int c) { return std::min<int64_t>(piece, seg_lo(me) + myn - myclo(c)); };
-                    // prime chunk 0 (reduce + cast into send buffer, fully synced)
-                    if (nC > 0) { reduce_cast(myclo(0), myclen(0)); ggml_backend_synchronize(backend); }
-                    for (int c = 0; c < nC; c++) {
-                        // post phase-2 write of chunk c to every peer (async)
-                        for (uint32_t p = 0; p < W; p++) {
-                            if (p == me) continue;
-                            const uint64_t remote = peer_hdr[p].base + (uint64_t)(1 + par * W + me) * peer_hdr[p].slot + (uint64_t) myclo(c) * esz;
-                            if (!state.peers[p]->rdma_write_imm(state.hmr[p], hbase + (size_t) myclo(c) * esz, (size_t) myclen(c) * esz, remote, peer_hdr[p].rkey, me, /*wait=*/false)) {
-                                return false;
-                            }
-                        }
-                        // overlap: reduce+cast chunk c+1 on GPU while chunk c flies on the wire
-                        if (c + 1 < nC) reduce_cast(myclo(c + 1), myclen(c + 1));
-                        // wait chunk c sends, then ensure chunk c+1 landed in the send buffer before next post
-                        for (uint32_t p = 0; p < W; p++) {
-                            if (p == me) continue;
-                            if (!state.peers[p]->rdma_write_wait()) return false;
-                        }
-                        if (c + 1 < nC) ggml_backend_synchronize(backend);
-                    }
-                    // receive reduced segments from peers, chunked to match their sends (in-order per QP)
-                    for (uint32_t p = 0; p < W; p++) {
-                        if (p == me || seg_len(p) == 0) continue;
-                        const int64_t pn     = seg_len(p);
-                        const int     pC     = nchunks(pn);
-                        const int64_t ppiece = pC > 0 ? (pn + pC - 1) / pC : 0;
-                        for (int c = 0; c < pC; c++) {
-                            const int64_t plo  = seg_lo(p) + (int64_t) c * ppiece;
-                            const int64_t plen = std::min<int64_t>(ppiece, seg_lo(p) + pn - plo);
-                            uint32_t imm = 0;
-                            if (!state.peers[p]->rdma_wait_imm(&imm)) return false;
-                            ggml_tensor * in  = host_1d(GGML_TYPE_BF16, (size_t)(1 + par * W + p) * slot + (size_t) plo * esz, plen);
-                            ggml_tensor * out = dst_1d(plo, plen);
-                            compute_nodes(new_cpy_node(in, out), nullptr);
-                        }
-                    }
-                } else {
                 // reduce my segment: t_dst[seg me] += sum over peers of their segment (bf16 in recv slot p)
                 if (seg_len(me) > 0) {
                     ggml_tensor * mine = dst_1d(seg_lo(me), seg_len(me));
